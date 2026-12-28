@@ -18,8 +18,8 @@ import argparse
 import bisect
 
 from common import (MONTHLY, RECENT, WINDOW, above_zero, beijing_now, cgb10y, clean, confirmed, csindex, due_units, fill_pe, history,
-                    index_live, last_weekday, longest_gap, may_be_open, multiplier, order_lines, pct_high, pct_low, read_bought,
-                    rule_file, setup_output, show_day, solve, still_to_buy, stop, tier_view, together, walk_levels, yearly_dividend,
+                    index_live, last_weekday, longest_gap, may_be_open, multiplier, format_order, order_result, pct_high, pct_low, read_bought,
+                    rule_file, setup_output, show_day, solve, stop, tier_view, together, walk_levels, yearly_dividend,
                     yield_lookup, zero_or_more)
 
 RULERS = {   # 名字 → (说明, 数越大越便宜吗, 和国债比吗)
@@ -253,15 +253,14 @@ def moment(rule, s, hist, recent, live=None):
                 price_drop=1 - price[-1] / max(price[-WINDOW:]))
 
 
-def tier_state(t, close, today):
+def tier_state(t, close, today, distance):
     """这一档的状态，一句话。close 是最近收盘那个时点，today 是盘中那个（没有就是 None）。"""
     c = close["view"]["tiers"][t]
     l = today["view"]["tiers"][t] if today else None
     if not c["trig"]:
         if l and l["trig"]:
             return "今天盘中到档，在档位下"
-        latest = (today or close)["view"]
-        return f"没触发，还要再跌 {1 - latest['tiers'][t]['level'] / latest['now']:.1%}"
+        return f"没触发，还要再跌 {distance:.1%}"
     text = f"{show_day(c['trig'])} 触发，"
     if not today:
         return text + ("仍在档位下" if c["below"] else "已回到档位上方，先不补")
@@ -270,7 +269,7 @@ def tier_state(t, close, today):
     return text + ("最近收盘已确认，今天盘中涨回上方也照买" if c["below"] else "已回到档位上方，先不补")
 
 
-def report_drawdown(rule, s, live, unit, val, bought=None, used=0, stale=None):
+def drawdown_result(rule, s, live, val, bought=None, used=0, stale=None):
     """按跌幅分档、按便宜度定倍数。val 是估值历史那条指数的序列，可以和价格指数是同一条。
     开市时，最近收盘和盘中各算一遍，每一档取该有的较大的那个；重新生效只看收盘。收盘以后只看新的收盘。"""
     values = ruler_values(rule, val["days"], val["price"], val["pe"], val["div"], val["bond"])
@@ -282,6 +281,47 @@ def report_drawdown(rule, s, live, unit, val, bought=None, used=0, stale=None):
     today = latest if latest is not close else None
     view, stress = latest["view"], rule.get("dividend_stress")
 
+    scale = latest["price"] / latest["total"]
+    due = {t: max(close["due"][t], latest["due"][t]) for t in rule["tiers"]}
+    tiers = {}
+    for t in rule["tiers"]:
+        c, l = close["view"]["tiers"][t], view["tiers"][t]
+        tiers[t] = dict(level=l["level"] * scale, hit=c["trig"] or l["trig"], below=l["below"],
+                        since=c["rearm"] or s["days"][0], rearm=c["rearm"],
+                        distance=1 - l["level"] / view["now"])
+    extra = rule.get("monthly_extra")
+    if extra:   # 条件满足就当成最后一档，和别的档一起算进结论
+        if min(latest["scores"][:2] + [latest["full"].get("pe", 100)]) >= extra["score"]:
+            due[MONTHLY] = extra["units"]
+    review = rule.get("review_below", 0)
+
+    def level_of(line, cuts):   # 便宜度正好到 line 时的点位，几种算法里取最低的
+        ways = [(cut, i) for cut in cuts for i in (1, 3)]
+        return latest["price"] * min(solve(lambda k, c=cut, i=i: latest["scored"](k, c)[1][i], line, 0.2, 5.0) for cut, i in ways)
+    marks = [(line, level_of(line, (0, stress) if stress else (0,))) for line in sorted(x[0] for x in rule["multipliers"])]
+    if review:
+        marks.insert(0, (review, level_of(review, (0,))))
+    order = order_result(due, bought, used, rule.get("daily_cap"), rule["active"], stale)
+    # 求完分界后，结果里只留数据，不留依赖历史序列的计算函数。
+    del close["scored"]
+    if today:
+        del today["scored"]
+    return dict(rule=rule, close=close, latest=latest, today=today, tiers=tiers, marks=marks,
+                values=values, days=val["days"], n_hist=n_hist, order=order,
+                monthly_met=MONTHLY in due, review=min(latest["scores"][:2]) < review)
+
+
+def report_drawdown(rule, s, live, unit, val, bought=None, used=0, stale=None):
+    print_drawdown(drawdown_result(rule, s, live, val, bought, used, stale), unit)
+
+
+def print_drawdown(result, unit=None):
+    rule, order = result["rule"], result["order"]
+    close, latest, today = result["close"], result["latest"], result["today"]
+    view, stress, n_hist = latest["view"], rule.get("dividend_stress"), result["n_hist"]
+    due, bought, stale = order["due"], order["bought"], order["stale"]
+    show_bought = bought is not None and bool(rule["tiers"])
+    marks = result["marks"]
     print(f"- 指数 {latest['price']:,.2f}；含分红比一年最高（{show_day(view['high_day'])}）低 **{view['drop']:.1%}**，"
           f"只看价格低 {latest['price_drop']:.1%}，差的是这段时间发掉的分红。")
     print(f"- 市盈率 {latest['pe']:.2f}，十年国债 {latest['bond']:.2f}%。便宜度 = 历史上有百分之多少的日子比现在贵（{n_hist} 个交易日）。")
@@ -297,40 +337,30 @@ def report_drawdown(rule, s, live, unit, val, bought=None, used=0, stale=None):
               + "、".join(f"{x:.1f}" for x in close["scores"]) + f"，{close['times']:g} 倍。收盘和盘中各算一遍，每一档取该有的较大的那个。")
     print()
     money = (lambda u: f"{u:g} 份" + (f"（{u * unit:,.0f} 元）" if unit else ""))
-    scale = latest["price"] / latest["total"]
-    due = {t: max(close["due"][t], latest["due"][t]) for t in rule["tiers"]}
-    short = still_to_buy(due, bought)[0] if bought is not None else None
-    print("| 档位 | 对应指数点位 | 状态 | 按规则一共该有 | 从哪天以后算本轮 |" + (" 本轮已买 | 还差 |" if short else ""))
-    print("| --- | ---: | --- | ---: | --- |" + (" ---: | ---: |" if short else ""))
+    print("| 档位 | 对应指数点位 | 状态 | 按规则一共该有 | 从哪天以后算本轮 |" + (" 本轮已买 | 还差 |" if show_bought else ""))
+    print("| --- | ---: | --- | ---: | --- |" + (" ---: | ---: |" if show_bought else ""))
     for t in rule["tiers"]:
-        c, l = close["view"]["tiers"][t], view["tiers"][t]
-        hit = c["trig"] or l["trig"]
-        since = show_day(c["rearm"]) if c["rearm"] else f"{show_day(s['days'][0])}（数据从这天起，没有重新生效过）"
+        row = result["tiers"][t]
+        hit = row["hit"]
+        since = show_day(row["since"]) + ("" if row["rearm"] else "（数据从这天起，没有重新生效过）")
+        missing = order["short"][t] if show_bought and not stale else None
         owed = "—" if not hit else "待核验" if stale else money(due[t])
-        print(f"| 跌 {t:g}% | {l['level'] * scale:,.0f} | {tier_state(t, close, today)} | {owed} | {since if hit else '—'} |"
-              + (f" {bought.get(t, 0):g} 份 | {'待核验' if stale else f'{short[t]:g} 份'} |" if short else ""))
+        print(f"| 跌 {t:g}% | {row['level']:,.0f} | {tier_state(t, close, today, row['distance'])} | {owed} | {since if hit else '—'} |"
+              + (f" {bought.get(t, 0):g} 份 | {'待核验' if stale else f'{missing:g} 份'} |" if show_bought else ""))
     print()
     extra = rule.get("monthly_extra")
-    if extra:   # 条件满足就当成最后一档，和别的档一起算进结论
-        if min(latest["scores"][:2] + [latest["full"].get("pe", 100)]) >= extra["score"]:
-            due[MONTHLY] = extra["units"]
+    if extra:
         print(f"- 便宜时每月另买：两种平均和市盈率尺子都到 {extra['score']:g} 才买，" + (
-              "**待核验**。" if stale else "现在不满足。" if MONTHLY not in due else
+              "**待核验**。" if stale else "现在不满足。" if not result["monthly_met"] else
               f"**现在满足**，每月 {money(extra['units'])}，已经算进下面的结论。和档位合用每天的上限，档位先买；没买完的顺延，"
               "这个月里后来有哪天不满足了，剩下的就取消。"))
     review = rule.get("review_below", 0)
-    if min(latest["scores"][:2]) < review:
+    if result["review"]:
         print(f"- **有一种算法低于 {review}：很贵了，专门复核一次要不要卖出手动买进的部分。** 复核不等于卖。")
 
-    def level_of(line, cuts):   # 便宜度正好到 line 时的点位，几种算法里取最低的
-        ways = [(cut, i) for cut in cuts for i in (1, 3)]
-        return latest["price"] * min(solve(lambda k, c=cut, i=i: latest["scored"](k, c)[1][i], line, 0.2, 5.0) for cut, i in ways)
-    marks = [(line, level_of(line, (0, stress) if stress else (0,))) for line in sorted(x[0] for x in rule["multipliers"])]
-    if review:
-        marks.insert(0, (review, level_of(review, (0,))))
     print("- 便宜度的分界大约在这些点位（盈利、分红、国债不变，几种算法取最低的" + ("，买入的分界含压力测试" if stress else "") + "）："
           + "；".join(f"{line:g} 分约 {p:,.0f}" for line, p in marks) + "。")
-    for line in order_lines(due, bought, used, rule.get("daily_cap"), money, rule["active"], stale):
+    for line in format_order(order, money):
         print(line)
 
 
@@ -362,7 +392,7 @@ def walk_position(rule, days, price, pe, div, bond, live=False):
                 path=walk_levels(full, rule["bounds"], hyst, back), path_near=walk_levels(near, rule["bounds"], hyst, back))
 
 
-def report_position(rule, s, live, stale=None):
+def position_result(rule, s, live, stale=None):
     """按便宜度定该持有几成。只用一个时点：有今天的点位就用今天的，没有就用最近收盘。"""
     days, price, pe = list(s["days"]), list(s["price"]), list(s["pe"])
     div = list(s["div"]) if s["div"] else None
@@ -373,27 +403,18 @@ def report_position(rule, s, live, stale=None):
         if div:
             div.append(div[-1])
     w = walk_position(rule, days, price, pe, div, s["bond"], bool(live))
-    (full, a_full, near, a_near), now, path, earn = w["last"], w["now"], w["path"], w["earn"]
+    now, path, earn = w["now"], w["path"], w["earn"]
     hyst, back = rule.get("hysteresis", 5), rule.get("reentry", 50)
     level, level_near = path[-1], w["path_near"][-1]
     weight = rule["weights"][level]
     changes = [i for i in range(1, len(path)) if path[i] != path[i - 1]][-4:]
 
-    print(f"- 指数 {price[-1]:,.2f}，市盈率 {pe[-1]:.2f}，十年国债 {s['bond'](days[-1]):.2f}%。")
-    print()
-    print_rulers(full, near, now, a_full, a_near)
-    print()
-    print(f"- 按规则该持有：**满仓金额的 {weight:g}%**。" + ("最近几次换档：" + "；".join(
-          f"{show_day(w['days'][i])} {rule['weights'][path[i - 1]]:g}% → {rule['weights'][path[i]]:g}%" for i in changes) + "。"
-          if changes else ""))
-    if level_near < level:
-        print(f"- 只比最近五年的算法低一些，只到 {rule['weights'][level_near]:g}%：**要新增的部分先不买，等两种都到这一档**；卖出照做。")
+    change, warning = None, False
     ok = [e for e in earn if e]
     if len(ok) > WINDOW:
         change = 100 * (ok[-1] / ok[-1 - WINDOW] - 1)
         low, high = rule.get("earnings_check", [-10, 50])
-        print(f"- 隐含盈利（点位 ÷ 市盈率）比一年前 {change:+.0f}%" + (
-              "：**变化很大，升档买之前先拆开看是谁的利润、是不是周期高点或在恶化。**" if change <= low or change >= high else "。"))
+        warning = change <= low or change >= high
 
     def score_at(k):
         x = {}
@@ -409,17 +430,51 @@ def report_position(rule, s, live, stale=None):
         return score_with(w["hist"], w["recent"], x)[1]
     marks = []
     if level < len(rule["bounds"]):
-        k = solve(score_at, rule["bounds"][level] + hyst if level else back, 0.1, 5.0)
-        marks.append((f"升到 {rule['weights'][level + 1]:g}%" if level else "清仓后重新开始买") + f" 约 {price[-1] * k:,.0f} 点")
+        score = rule["bounds"][level] + hyst if level else back
+        marks.append(("升到" if level else "重新开始", rule["weights"][level + 1], score,
+                      price[-1] * solve(score_at, score, 0.1, 5.0)))
     if level > 0:
-        k = solve(score_at, rule["bounds"][level - 1] - hyst, 0.1, 5.0)
-        marks.append(f"降到 {rule['weights'][level - 1]:g}% 约 {price[-1] * k:,.0f} 点")
+        score = rule["bounds"][level - 1] - hyst
+        marks.append(("降到", rule["weights"][level - 1], score, price[-1] * solve(score_at, score, 0.1, 5.0)))
+    return dict(rule=rule, walk=w, price=price[-1], pe=pe[-1], bond=s["bond"](days[-1]), day=days[-1],
+                weight=weight, changes=changes, wait=level_near < level, level_near=level_near,
+                change=change, warning=warning, marks=marks, stale=stale, tolerance=rule.get("tolerance", 15),
+                status="待核验" if rule["active"] else "规则未覆盖",
+                reason=(stale or "现在拿着几成") if rule["active"] else "规则未经确认")
+
+
+def report_position(rule, s, live, stale=None):
+    print_position(position_result(rule, s, live, stale))
+
+
+def print_position(result):
+    rule, w, stale = result["rule"], result["walk"], result["stale"]
+    (full, a_full, near, a_near), now, path = w["last"], w["now"], w["path"]
+    weight, changes, level_near = result["weight"], result["changes"], result["level_near"]
+    change = result["change"]
+    print(f"- 指数 {result['price']:,.2f}，市盈率 {result['pe']:.2f}，十年国债 {result['bond']:.2f}%。")
+    print()
+    print_rulers(full, near, now, a_full, a_near)
+    print()
+    print(f"- 按规则该持有：**满仓金额的 {weight:g}%**。" + ("最近几次换档：" + "；".join(
+          f"{show_day(w['days'][i])} {rule['weights'][path[i - 1]]:g}% → {rule['weights'][path[i]]:g}%" for i in changes) + "。"
+          if changes else ""))
+    if result["wait"]:
+        print(f"- 只比最近五年的算法低一些，只到 {rule['weights'][level_near]:g}%：**要新增的部分先不买，等两种都到这一档**；卖出照做。")
+    if change is not None:
+        print(f"- 隐含盈利（点位 ÷ 市盈率）比一年前 {change:+.0f}%" + (
+              "：**变化很大，升档买之前先拆开看是谁的利润、是不是周期高点或在恶化。**" if result["warning"] else "。"))
+
+    marks = []
+    for direction, target, score, point in result["marks"]:
+        label = "清仓后重新开始买" if direction == "重新开始" else f"{direction} {target:g}%"
+        marks.append(f"{label} 约 {point:,.0f} 点")
     if marks:
         print("- 换档大约在（盈利和国债不变）：" + "；".join(marks) + "。")
     if stale:
         print(f"- **待核验**：{stale}上面是旧读数，不能当成今天的。")
         return
-    gap, top = rule.get("tolerance", 15), rule["weights"][-1]
+    gap, top = result["tolerance"], rule["weights"][-1]
     print("- " + ("怎么用" if rule["active"] else "演示（不是确认过的规则，不当作买卖结论）") + "：")
     print(f"  - **买：** {weight:g}% 是要买到的数，也是上限。先看基本面有没有变坏；没变坏，拿着的比它少、差出满仓金额的 {gap:g}% 以上，才分几次补。")
     print(f"  - **卖：** 只有两种情况。上次买卖以后降过档，而且拿着的比新一档多：卖到新一档；拿着的超过满仓金额"

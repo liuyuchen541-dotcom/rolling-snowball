@@ -416,6 +416,12 @@ def yearly_dividend(price, total):
 
 # ---------------------------------------------------------------- 分档
 
+def daily_drops(series, window=WINDOW):
+    """从满一年的第一天起，按当时能看到的收盘算跌幅，供分档和画图共用。"""
+    for i in range(window - 1, len(series)):
+        yield i, series[i] / max(series[i - window + 1:i + 1]) - 1
+
+
 def tier_view(days, series, tiers, window=WINDOW):
     """按跌幅分档。series 用含分红的点位；tiers 是百分数，如 [5, 10, 20]。
     每档触发一次以后，要等跌幅回到这一档的一半以内（刚好一半不算），才重新生效。满一年的那个收盘就开始判断。
@@ -424,8 +430,7 @@ def tier_view(days, series, tiers, window=WINDOW):
         stop(f"点位只有 {len(series)} 个交易日，不到一年（{window} 个），算不出一年最高。")
     trig = {t: None for t in tiers}
     rearm = {t: None for t in tiers}
-    for i in range(window - 1, len(series)):
-        dd = series[i] / max(series[i - window + 1:i + 1]) - 1
+    for i, dd in daily_drops(series, window):
         for t in tiers:
             if trig[t] is None and dd <= -t / 100 + EPS:
                 trig[t] = days[i]
@@ -482,35 +487,74 @@ def tier_name(t):
     return "每月另买" if t == MONTHLY else f"跌 {t:g}% 档"
 
 
-def order_lines(due, bought, used, cap, show, active, stale=None):
+def order_result(due, bought, used, cap, active, stale=None):
     """最后的结论，只给一个。due 每档一共该有几份，每月另买的条件满足时也算一档，键是 MONTHLY；
     bought 账本里每档已经买的（None 是没填，里面没有 MONTHLY 是没填这个月另买过几份）；
     used 今天一共下了几份（已经算在 bought 里，这里只用来扣每天的上限）；cap 每天最多几份；
-    show 把份数写成文字；active 是不是读者确认过的现行规则；stale 数据为什么不能用（None 是能用）。"""
-    head = "- 结论：" if active else "- 演示（不是确认过的规则，不当作买卖结论）："
+    active 是不是读者确认过的现行规则；stale 数据为什么不能用（None 是能用）。"""
     total, monthly = sum(due.values()), due.get(MONTHLY)
+    short = today = gap = buy = rest = None
+    if bought is not None:
+        short, today = still_to_buy(due, bought, None if cap is None else cap - used)
+        if monthly and MONTHLY not in bought:
+            short[MONTHLY] = None
+        elif not stale:
+            gap, buy = sum(short.values()), sum(today.values())
+            rest = gap - buy
     if stale:
+        code, status, reason = "stale", "待核验", stale
+    elif not total:
+        code, status, reason = "empty", "不动", "今天没有要手动买的档位"
+        gap = buy = rest = 0
+    elif bought is None:
+        code, status, reason = "ledger", "待核验", "要先对账本"
+    elif monthly and MONTHLY not in bought:
+        code, status, reason = "monthly", "待核验", "每月另买，这个月已经买了几份？"
+    elif not gap:
+        code, status, reason = "complete", "不动", "该有的都买齐了"
+    elif not buy:
+        code, status, reason = "limit", "不动", "今天已经达到上限"
+    else:
+        code, status, reason = "buy", "买", "按档位补足" if not rest else "先买到今天的上限"
+
+    # 演示保留试算，供原命令打印；对外的结论和可执行份数单独给出。
+    return dict(active=active, stale=stale, used=used, cap=cap, due=due, bought=bought, total=total,
+                monthly=monthly, short=short if not stale else None, gap=gap, rest=rest,
+                today=today if buy is not None else None, buy=buy, units=buy if active else None,
+                status=status if active else "规则未覆盖", reason=reason if active else "规则未经确认",
+                code=code)
+
+
+def order_lines(due, bought, used, cap, show, active, stale=None):
+    return format_order(order_result(due, bought, used, cap, active, stale), show)
+
+
+def format_order(result, show):
+    active, stale, code = result["active"], result["stale"], result["code"]
+    used, cap = result["used"], result["cap"]
+    total, monthly = result["total"], result["monthly"]
+    gap, buy, today = result["gap"], result["buy"], result["today"]
+    head = "- 结论：" if active else "- 演示（不是确认过的规则，不当作买卖结论）："
+    if code == "stale":
         return [f"{head}**待核验**。{stale}上面是旧读数，不能当成今天的，也不给份数。"]
-    if not total:
+    if code == "empty":
         return [f"{head}今天没有要手动买的档位" + ("。定投照旧，和手动买分开算。" if active else "。")]
     plan = f"按规则一共该有 {show(total)}" + (f"，其中每月另买 {monthly:g} 份" if monthly else "") + "。"
-    if bought is None:
+    if code == "ledger":
         return [f"{head}{plan}**今天该买几份，要先对账本：** 每一档各算“该有的 − 本轮这一档已经买的”，"
                 "最少是 0，再加起来；某一档买多了，不拿去抵别的档。",
                 "- 数好账本，把每档本轮已买的份数填上再跑一次，如 `--bought 5=5 10=10`（今天已经下、没撤的单也算进去）；"
                 "本轮一分没买，写 `--bought 0`。" + ("每月另买，再填这个月已经买了几份，没买过写 `--monthly 0`。" if monthly else "")
                 + "账本读不到，结论就是“待核验”。"]
-    if monthly and MONTHLY not in bought:
+    if code == "monthly":
         return [f"{head}{plan}**还差一个数：** 每月另买，这个月已经买了几份？数好账本，加上它再跑一次，没买过写 `--monthly 0`。"]
-    short, today = still_to_buy(due, bought, None if cap is None else cap - used)
-    gap, buy = sum(short.values()), sum(today.values())
     limit = "" if cap is None else f"每天最多 {show(cap)}，今天已经下了 {used:g} 份。"
-    if not gap:
+    if code == "complete":
         return [f"{head}该有的 {show(total)}都买齐了，今天不动。"]
-    if not buy:
+    if code == "limit":
         return [f"{head}还差 {show(gap)}，但是{limit}今天不再买，下个交易日按最新数据重算。"]
     each = "、".join(f"{tier_name(t)} {today[t]:g} 份" for t in sorted(today) if today[t])
-    rest = f"剩下的 {gap - buy:g} 份，下个交易日按最新数据重算，再接着买。" if gap > buy else ""
+    rest = f"剩下的 {result['rest']:g} 份，下个交易日按最新数据重算，再接着买。" if result["rest"] else ""
     return [f"{head}**今天买 {show(buy)}**（{each}）。{limit}{rest}下单前再看一眼：基本面有没有变坏，规则里有没有写明的例外。"]
 
 

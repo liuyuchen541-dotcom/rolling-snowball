@@ -21,7 +21,7 @@ import io
 import os
 
 from common import (EXAMPLE_RULES, above_zero, beijing_now, confirmed, get_json, history, http_get, last_weekday, load_json,
-                    multiplier, order_lines, pct_low, read_bought, rule_file, setup_output, split_list, still_to_buy, stop, tencent,
+                    multiplier, format_order, order_result, pct_low, read_bought, rule_file, setup_output, split_list, stop, tencent,
                     together, zero_or_more)
 
 WINDOW = 252                 # 一年的交易日数
@@ -138,6 +138,18 @@ def days_between(early, late):
     return (dt.datetime.strptime(late, "%Y%m%d") - dt.datetime.strptime(early, "%Y%m%d")).days
 
 
+def premium_rows(codes, quotes):
+    for code in codes:
+        f = quotes.get(code) or []
+        try:
+            price, nav, premium = float(f[3]), float(f[78]), float(f[77])
+            if nav <= 0 or abs(price / nav - 1 - premium / 100) > 0.002:
+                raise ValueError
+            yield code, (f[1], price, nav, premium)
+        except (IndexError, ValueError):
+            yield code, None
+
+
 def etf_premium(codes):
     print()
     print("| 场内 ETF | 现价 | 参考净值 | 溢价 |")
@@ -147,20 +159,17 @@ def etf_premium(codes):
     except Exception as exc:
         print(f"| 没取到（{exc}） | | | 待核验 |")
         return
-    for code in codes:
-        f = quotes.get(code) or []
-        try:
-            price, nav, premium = float(f[3]), float(f[78]), float(f[77])
-            if nav <= 0 or abs(price / nav - 1 - premium / 100) > 0.002:
-                raise ValueError
-            print(f"| {f[1]}（{code}） | {price:.3f} | {nav:.3f} | {premium:+.1f}% |")
-        except (IndexError, ValueError):
+    for code, quote in premium_rows(codes, quotes):
+        if quote is None:
             print(f"| {code} | | | 待核验 |")
+        else:
+            name, price, nav, premium = quote
+            print(f"| {name}（{code}） | {price:.3f} | {nav:.3f} | {premium:+.1f}% |")
     print()
     print("溢价 1% 以内才考虑，超过就等：溢价等于一上来先亏掉那一截，还可能很快消失。")
 
 
-def report(rows, months, rule, active, x=None, own_cape=None, bought=None, used=0, today=None, fetched=True, last_close=None):
+def spx_result(rows, months, rule, active, own_cape=None, bought=None, used=0, today=None, fetched=True, last_close=None):
     """rows 是标普每天的收盘，months 是席勒月表；fetched 是这次有没有取到收盘，没取到的，缓存要有 last_close（最近一个工作日）那天的。
     收盘或月表旧了，只报读数，不给份数和定投倍数。"""
     today = today or beijing_now().strftime("%Y%m%d")
@@ -175,53 +184,77 @@ def report(rows, months, rule, active, x=None, own_cape=None, bought=None, used=
     if missed or days_between(day, today) > OLD_PRICE_DAYS:
         stale = f"标普的收盘只到 {show(day)}{'，这次没有取到更新的' if missed else ''}。"
     if own_cape:
-        cape, how = own_cape, "自己填的数"
+        cape = own_cape
     else:
         month, avg, value = months[-1]
         cape = value * price / avg
-        how = f"{month[:4]}-{month[4:6]} 的 {value:.2f}（月均价 {avg:,.0f}）按指数涨跌推算"
         if days_between(month, day) > OLD_CAPE_DAYS:
             stale = (stale or "") + f"席勒月表只到 {month[:4]}-{month[4:6]}，盈利没更新，贵不贵说不准；查到今天的席勒市盈率，用 --cape 填进来再跑。"
     hist = sorted(m[2] for m in past[-MONTHS:])
     cheap = pct_low(hist, cape)
     braked = cheap < brake
 
+    line = hist[len(hist) - int(len(hist) * brake // 100)] if braked else None
+    levels = {t: dict(v, since=v["rearm"] or rows[0][0], distance=1 - v["level"] / price)
+              for t, v in view.items()}
+    due = {t: rule["units_per_point"] * t if view[t]["trig"] and view[t]["below"] and not braked else 0 for t in tiers}
+    order = order_result(due, bought, used, rule.get("daily_cap"), active, stale)
+    return dict(rule=rule, day=day, price=price, high=high, high_day=high_day, drop=1 - price / high,
+                cape=cape, source=None if own_cape else months[-1], cheap=cheap, braked=braked, line=line, history=past[-MONTHS:],
+                release=price * line / cape if braked else None, review=cape > rule["review_cape"],
+                quarterly=None if stale else multiplier(cheap, rule["quarterly"]), tiers=levels, order=order)
+
+
+def report(rows, months, rule, active, x=None, own_cape=None, bought=None, used=0, today=None, fetched=True, last_close=None):
+    result = spx_result(rows, months, rule, active, own_cape, bought, used, today, fetched, last_close)
+    print_spx(result, x)
+
+
+def print_spx(result, x=None):
+    rule, view, order = result["rule"], result["tiers"], result["order"]
+    active, stale, bought, due = order["active"], order["stale"], order["bought"], order["due"]
+    show_bought = bought is not None and bool(view)
+    day, price, high, high_day = result["day"], result["price"], result["high"], result["high_day"]
+    cape, cheap = result["cape"], result["cheap"]
+    how = "自己填的数"
+    if result["source"]:
+        month, avg, value = result["source"]
+        how = f"{month[:4]}-{month[4:6]} 的 {value:.2f}（月均价 {avg:,.0f}）按指数涨跌推算"
+    brake, braked, line = rule["brake"], result["braked"], result["line"]
     print("# 标普500 读数")
     print()
     if not active:
         print("参数是示例，或者是还没确认的草案：**下面只是演示。** 没有自己的现行规则，问“今天怎么操作”，结论就是“规则未覆盖”。")
         print()
-    print(f"- {show(day)} 收盘 {price:,.2f}，比一年最高收盘 {high:,.2f}（{show(high_day)}）低 **{1 - price / high:.1%}**。")
+    print(f"- {show(day)} 收盘 {price:,.2f}，比一年最高收盘 {high:,.2f}（{show(high_day)}）低 **{result['drop']:.1%}**。")
     print(f"- 席勒市盈率约 **{cape:.1f}**（{how}）。近 20 年有 {cheap:.0f}% 的月份比现在贵，便宜度 {cheap:.0f}，"
           + (f"低于 {brake:g}：**刹车，跌到档位也先不买**。" if braked else "可以按档位买。"))
     if braked:   # 便宜度要到 25，席勒得低于近 20 年第 60 高的月份
-        line = hist[len(hist) - int(len(hist) * brake // 100)]
-        print(f"- 刹车放开：席勒低于约 {line:.1f}，按现在的盈利是指数约 {price * line / cape:,.0f} 点以下。")
-    if cape > rule["review_cape"]:
+        print(f"- 刹车放开：席勒低于约 {line:.1f}，按现在的盈利是指数约 {result['release']:,.0f} 点以下。")
+    if result["review"]:
         print(f"- **席勒超过 {rule['review_cape']:g}：专门复核一次，要不要卖出手动买进的部分。** 复核不等于卖。")
     print()
     money = (lambda u: f"{u:g} 份" + (f"（{u * x:,.0f} 元）" if x else ""))
-    due = {t: rule["units_per_point"] * t if view[t]["trig"] and view[t]["below"] and not braked else 0 for t in tiers}
-    short = still_to_buy(due, bought)[0] if bought is not None else None
-    print("| 档位 | 对应点位 | 状态 | 按规则一共该有 | 从哪天以后算本轮 |" + (" 本轮已买 | 还差 |" if short else ""))
-    print("| --- | ---: | --- | ---: | --- |" + (" ---: | ---: |" if short else ""))
-    for t in tiers:
+    print("| 档位 | 对应点位 | 状态 | 按规则一共该有 | 从哪天以后算本轮 |" + (" 本轮已买 | 还差 |" if show_bought else ""))
+    print("| --- | ---: | --- | ---: | --- |" + (" ---: | ---: |" if show_bought else ""))
+    for t in view:
         v = view[t]
         if not v["trig"]:
-            state = f"没触发，还要再跌 {1 - v['level'] / price:.1%}"
+            state = f"没触发，还要再跌 {v['distance']:.1%}"
         else:
             state = f"{show(v['trig'])} 触发，" + ("仍在档位下" if v["below"] else "已回到档位上方，先不补")
             state += "，刹车中" if v["below"] and braked else ""
+        missing = order["short"][t] if show_bought and not stale else None
         owed = "—" if not v["trig"] else "待核验" if stale else money(due[t])
-        since = "—" if not v["trig"] else show(v["rearm"]) if v["rearm"] else f"{show(rows[0][0])}（数据从这天起，没有重新生效过）"
+        since = "—" if not v["trig"] else show(v["rearm"]) if v["rearm"] else f"{show(v['since'])}（数据从这天起，没有重新生效过）"
         print(f"| 跌 {t:g}% | {v['level']:,.0f} | {state} | {owed} | {since} |"
-              + (f" {bought.get(t, 0):g} 份 | {'待核验' if stale else f'{short[t]:g} 份'} |" if short else ""))
+              + (f" {bought.get(t, 0):g} 份 | {'待核验' if stale else f'{missing:g} 份'} |" if show_bought else ""))
     print()
     if stale:
         print("- 每季定投买几倍：待核验。")
     else:
-        print(f"- 每季定投：今天的便宜度对应基础金额的 **{multiplier(cheap, rule['quarterly']):g} 倍**。倍数在每季约定的那天定一次，平时的读数只供参考。")
-    for line in order_lines(due, bought, used, rule.get("daily_cap"), money, active, stale):
+        print(f"- 每季定投：今天的便宜度对应基础金额的 **{result['quarterly']:g} 倍**。倍数在每季约定的那天定一次，平时的读数只供参考。")
+    for line in format_order(order, money):
         print(line)
 
 

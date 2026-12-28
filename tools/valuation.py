@@ -129,6 +129,17 @@ def fade_path(case, sc, profit):
     return out
 
 
+def bank_years(case, sc):
+    """折现和逐年表共用同一条净资产、盈利和分红路径。"""
+    book = case["bvps"]
+    for i in range(case["years"]):
+        roe = at(sc["roe"], i)
+        eps = book * roe / 100
+        dps = eps * at(sc["payout"], i) / 100
+        yield i + 1, book, roe, eps, dps
+        book += eps - dps
+
+
 def parts(case, sc, rate):
     """每股价值拆成四块：预测期、过渡期、永续期、净金融资产。rate 是百分数。"""
     r = rate / 100
@@ -137,12 +148,10 @@ def parts(case, sc, rate):
         return None
     t = case["first_cash_in_years"]
     if case["model"] == "bank":
-        book, pv = case["bvps"], 0.0
-        for i in range(case["years"]):
-            eps = book * at(sc["roe"], i) / 100
-            dps = eps * at(sc["payout"], i) / 100
-            pv += dps / (1 + r) ** (t + i)
-            book += eps - dps
+        pv = 0.0
+        for year, book, _, eps, dps in bank_years(case, sc):
+            pv += dps / (1 + r) ** (t + (year - 1))
+        book += eps - dps
         end = book * (sc["terminal_roe"] / 100 - g) / (r - g) / (1 + r) ** (t + case["years"] - 1)
         return dict(explicit=pv, fade=0.0, terminal=end, assets=0.0)
     years = path(case, sc)
@@ -326,17 +335,68 @@ def percent(x):
     return "算不出" if x is None else f"{x:.1f}%"
 
 
-def report(case, rates, prices, show_years):
-    rate, price, unit = case["required_return"], case["price"], case.get("currency", "元")
+def year_rows(case, sc):
+    """逐年表保留原始数字，过渡期没有收入一列。"""
+    rows = []
+    if case["model"] == "bank":
+        return list(bank_years(case, sc))
+    years = path(case, sc)
+    for i, (rev, ni, cash) in enumerate(years):
+        rows.append((i + 1, at(sc["revenue_growth"], i), rev, ni, cash, cash / ni))
+    for k, (g, ni, cash) in enumerate(fade_path(case, sc, years[-1][1]), case["years"] + 1):
+        rows.append((k, g, None, ni, cash, cash / ni))
+    return rows
+
+
+def valuation_result(case, rates=None, prices=None, show_years=False):
+    rate, price = case["required_return"], case["price"]
     center = expected(case, rate)
     if center is None:
         stop("要求回报要比每个情景的永续增速高。")
+    if rates is None:
+        rates = [rate - 2, rate - 1, rate, rate + 1, rate + 2]
+    if prices is None:
+        prices = [price, round(center, 1), round(center * 0.9, 1), round(center * 0.8, 1)] if center else []
     now = implied_return(case, price)
+    scenarios = []
+    for sc in case["scenarios"]:
+        p = parts(case, sc, rate)
+        scenarios.append(dict(scenario=sc, parts=p, value=sum(p.values()), annual=implied_return(case, price, [sc]),
+                              years=year_rows(case, sc) if show_years else None))
+    worst = min(scenarios, key=lambda row: row["value"])
+    best = max(row["value"] for row in scenarios)
+    by_rate = []
+    for r in rates:
+        if r == rate:
+            by_rate.append((r, [row["value"] for row in scenarios], center))
+        else:
+            by_rate.append((r, [value(case, sc, r) for sc in case["scenarios"]], expected(case, r)))
+    by_price = []
+    for p in sorted(set(prices), reverse=True):
+        annual = now if p == price else implied_return(case, p)
+        low = worst["annual"] if p == price else implied_return(case, p, [worst["scenario"]])
+        by_price.append((p, p / center, annual, low))
+    rows = sensitivity(case, rate)
+    changes = []
+    for label, low, a, high, b in sorted(rows, key=lambda x: -abs((x[4] or center) - (x[2] or center))):
+        changes.append((label, low, a, None if a is None else a - center, high, b, None if b is None else b - center))
+    return dict(case=case, center=center, annual=now, worst=worst["value"], best=best, scenarios=scenarios,
+                rates=by_rate, prices=by_price, sensitivity=changes, warnings=warnings_for(case, rate), show_years=show_years)
+
+
+def report(case, rates, prices, show_years):
+    print_valuation(valuation_result(case, rates, prices, show_years))
+
+
+def print_valuation(result):
+    case = result["case"]
+    center, now = result["center"], result["annual"]
+    worst, best = result["worst"], result["best"]
+    rate, price, unit = case["required_return"], case["price"], case.get("currency", "元")
     print(f"# {case['company']}：估值结果")
     print()
     print(f"- 估值日 {case.get('valuation_date', '没写')}，现价 {money(price)} {unit}，要求回报 {rate:g}%。")
     print(f"- 按概率加权，每股约值 **{money(center)} {unit}**；现价买入，长期年回报约 **{percent(now)}**。")
-    worst, best = (f(value(case, s, rate) for s in case["scenarios"]) for f in (min, max))
     print(f"- 各情景在 {money(worst)}—{money(best)} {unit}之间。区间才是重点，不要只记中间那个数。")
     print()
     print("## 各情景")
@@ -344,33 +404,32 @@ def report(case, rates, prices, show_years):
     if case["model"] == "bank":
         print("| 情景 | 概率 | 每股价值 | 其中未来分红的现值 | 期末净资产价值的现值 | 按现价买的年回报 | 说明 |")
         print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
-        for sc in case["scenarios"]:
-            p = parts(case, sc, rate)
-            print(f"| {sc['name']} | {sc['probability']:g}% | {money(sum(p.values()))} | {money(p['explicit'])} | {money(p['terminal'])} | "
-                  f"{percent(implied_return(case, price, [sc]))} | {sc.get('story', '')} |")
+        for row in result["scenarios"]:
+            sc, p = row["scenario"], row["parts"]
+            print(f"| {sc['name']} | {sc['probability']:g}% | {money(row['value'])} | {money(p['explicit'])} | {money(p['terminal'])} | "
+                  f"{percent(row['annual'])} | {sc.get('story', '')} |")
     else:
         print(f"| 情景 | 概率 | 每股价值 | 前 {case['years']} 年 | 过渡期 | 永续期 | 净金融资产 | 按现价买的年回报 | 说明 |")
         print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
-        for sc in case["scenarios"]:
-            p = parts(case, sc, rate)
-            print(f"| {sc['name']} | {sc['probability']:g}% | {money(sum(p.values()))} | {money(p['explicit'])} | {money(p['fade'])} | "
-                  f"{money(p['terminal'])} | {money(p['assets'])} | {percent(implied_return(case, price, [sc]))} | {sc.get('story', '')} |")
+        for row in result["scenarios"]:
+            sc, p = row["scenario"], row["parts"]
+            print(f"| {sc['name']} | {sc['probability']:g}% | {money(row['value'])} | {money(p['explicit'])} | {money(p['fade'])} | "
+                  f"{money(p['terminal'])} | {money(p['assets'])} | {percent(row['annual'])} | {sc.get('story', '')} |")
     print()
     print("## 换一个要求回报，值多少")
     print()
     print("| 要求回报 | " + " | ".join(s["name"] for s in case["scenarios"]) + " | 加权 |")
     print("| ---: |" + " ---: |" * (len(case["scenarios"]) + 1))
-    for r in rates:
-        cells = [money(value(case, s, r)) for s in case["scenarios"]] + [money(expected(case, r))]
+    for r, values, average in result["rates"]:
+        cells = [money(v) for v in values] + [money(average)]
         print(f"| {r:g}% | " + " | ".join(cells) + " |")
     print()
     print("## 按这个价买，长期年回报")
     print()
     print("| 买价 | 相当于加权价值的 | 加权年回报 | 最差情景的年回报 |")
     print("| ---: | ---: | ---: | ---: |")
-    worst_sc = min(case["scenarios"], key=lambda s: value(case, s, rate))
-    for p in sorted(set(prices), reverse=True):
-        print(f"| {money(p)} | {p / center:.0%} | {percent(implied_return(case, p))} | {percent(implied_return(case, p, [worst_sc]))} |")
+    for p, ratio, annual, low in result["prices"]:
+        print(f"| {money(p)} | {ratio:.0%} | {percent(annual)} | {percent(low)} |")
     print()
     print("长期年回报按“一直拿着、假设都成真”算，不是一两年内会涨到哪里。")
     print()
@@ -378,18 +437,17 @@ def report(case, rates, prices, show_years):
     print()
     print("| 假设 | 往差里挪 | 每股价值 | 差 | 往好里挪 | 每股价值 | 差 |")
     print("| --- | --- | ---: | ---: | --- | ---: | ---: |")
-    rows = sensitivity(case, rate)
-    for label, low, a, high, b in sorted(rows, key=lambda x: -abs((x[4] or center) - (x[2] or center))):
-        gap = [("—" if v is None else f"{v - center:+,.2f}") for v in (a, b)]
+    for label, low, a, da, high, b, db in result["sensitivity"]:
+        gap = ["—" if v is None else f"{v:+,.2f}" for v in (da, db)]
         print(f"| {label} | {low} | {money(a)} | {gap[0]} | {high} | {money(b)} | {gap[1]} |")
     print()
     print("排在最前面的两三项，就是最该花时间核实的。")
-    if show_years:
-        print_years(case)
+    if result["show_years"]:
+        print_years(case, result["scenarios"])
     print()
     print("## 自查")
     print()
-    found = warnings_for(case, rate)
+    found = result["warnings"]
     for x in found:
         print(f"- {x}")
     if not found:
@@ -398,28 +456,27 @@ def report(case, rates, prices, show_years):
     print("这是按你写的假设算出来的，不是预测，也不是投资建议。")
 
 
-def print_years(case):
-    for sc in case["scenarios"]:
+def print_years(case, scenarios=None):
+    if scenarios is None:
+        scenarios = [dict(scenario=sc, years=year_rows(case, sc)) for sc in case["scenarios"]]
+    for row in scenarios:
+        sc = row["scenario"]
         print()
         print(f"## 逐年：{sc['name']}")
         print()
         if case["model"] == "bank":
             print("| 年 | 年初每股净资产 | 净资产回报率 | 每股盈利 | 每股分红 |")
             print("| ---: | ---: | ---: | ---: | ---: |")
-            book = case["bvps"]
-            for i in range(case["years"]):
-                eps = book * at(sc["roe"], i) / 100
-                dps = eps * at(sc["payout"], i) / 100
-                print(f"| {i + 1} | {book:,.2f} | {at(sc['roe'], i):g}% | {eps:,.2f} | {dps:,.2f} |")
-                book += eps - dps
+            for i, book, roe, eps, dps in row["years"]:
+                print(f"| {i} | {book:,.2f} | {roe:g}% | {eps:,.2f} | {dps:,.2f} |")
             continue
         print("| 年 | 增速 | 收入 | 归母净利润 | 归股东的自由现金 | 现金 ÷ 利润 |")
         print("| ---: | ---: | ---: | ---: | ---: | ---: |")
-        years = path(case, sc)
-        for i, (rev, ni, cash) in enumerate(years):
-            print(f"| {i + 1} | {at(sc['revenue_growth'], i):g}% | {rev:,.1f} | {ni:,.1f} | {cash:,.1f} | {cash / ni:.0%} |")
-        for k, (g, ni, cash) in enumerate(fade_path(case, sc, years[-1][1]), case["years"] + 1):
-            print(f"| {k}（过渡） | {g:.1f}% | — | {ni:,.1f} | {cash:,.1f} | {cash / ni:.0%} |")
+        for i, g, rev, ni, cash, ratio in row["years"]:
+            if rev is None:
+                print(f"| {i}（过渡） | {g:.1f}% | — | {ni:,.1f} | {cash:,.1f} | {ratio:.0%} |")
+            else:
+                print(f"| {i} | {g:g}% | {rev:,.1f} | {ni:,.1f} | {cash:,.1f} | {ratio:.0%} |")
 
 
 def main():
@@ -433,17 +490,13 @@ def main():
     case = load(args.file)
     if args.rate:
         case["required_return"] = whole_percent(args.rate, "--rate ")
-    r = case["required_return"]
-    center = expected(case, r)
     try:
         prices = [float(x) for x in split_list(args.prices)]
     except ValueError:
         prices = [0]
     if not all(0 < x < math.inf for x in prices):
         stop("--prices 后面只写比 0 大的数字，用空格或逗号分开，例如 --prices 14 15 16。")
-    if not prices and center:
-        prices = [case["price"], round(center, 1), round(center * 0.9, 1), round(center * 0.8, 1)]
-    report(case, [r - 2, r - 1, r, r + 1, r + 2], prices, args.years)
+    print_valuation(valuation_result(case, prices=prices or None, show_years=args.years))
 
 
 if __name__ == "__main__":

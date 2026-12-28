@@ -66,6 +66,8 @@ def bridge(a, b, rate):
     """返回 dict：起点、终点、逐步替换、单独替换、只取往上的、只取往下的。"""
     groups = BANK_GROUPS if a["model"] == "bank" else GENERAL_GROUPS
     start, end = expected(a, rate), expected(b, rate)
+    if start is None or end is None:
+        stop("要求回报要比每个情景的永续增速高。")
     steps, now, last = [], a, start
     for g in groups:
         now = swap(now, b, g)
@@ -83,28 +85,28 @@ def bridge(a, b, rate):
     return dict(start=start, end=end, steps=steps, alone=[(g[0], d) for g, d in alone], high=ends[0], low=ends[1])
 
 
-def main():
-    setup_output()
-    ap = argparse.ArgumentParser(description="价值桥：两份估值差在哪里")
-    ap.add_argument("a", help="甲的输入文件")
-    ap.add_argument("b", help="乙的输入文件")
-    ap.add_argument("--rate", type=above_zero, help="统一用的要求回报（百分数），不写就用甲的")
-    args = ap.parse_args()
-    a, raw = load(args.a), load(args.b)
+def bridge_result(a, raw, rate):
+    """对齐情景后判断分歧；原要求回报下的价值仍按各自的原稿算。"""
     b = line_up(a, raw)
-    rate = whole_percent(args.rate, "--rate ") if args.rate else a["required_return"]
-    if expected(a, rate) is None or expected(b, rate) is None:
-        stop("要求回报要比每个情景的永续增速高。")
     r = bridge(a, b, rate)
+    near = abs(r["end"] / r["start"] - 1) < 0.05
+    wide = (r["high"] - r["low"]) / abs(r["start"]) > 0.10
+    originals = [(who, case["required_return"], expected(case, case["required_return"]))
+                 for who, case in (("甲", a), ("乙", raw)) if case["required_return"] != rate]
+    return dict(r, a=a, b=b, rate=rate, difference=r["end"] - r["start"], originals=originals,
+                near=near, wide=wide, offset=near and wide, big=max(r["alone"], key=lambda x: abs(x[1])))
+
+
+def print_bridge(r):
+    a, b, rate = r["a"], r["b"], r["rate"]
     unit = a.get("currency", "元")
     print(f"# 价值桥：{a['company']}")
     print()
     print(f"- 统一用 {rate:g}% 的要求回报：甲 **{money(r['start'])} {unit}**，乙 **{money(r['end'])} {unit}**，"
-          f"差 {r['end'] - r['start']:+,.2f}。")
-    for who, case in (("甲", a), ("乙", raw)):
-        if case["required_return"] != rate:
-            print(f"- {who}原来用的是 {case['required_return']:g}%，那时算出来是 {money(expected(case, case['required_return']))} {unit}；"
-                  "这部分差别来自要求回报，不是现金流。")
+          f"差 {r['difference']:+,.2f}。")
+    for who, original, amount in r["originals"]:
+        print(f"- {who}原来用的是 {original:g}%，那时算出来是 {money(amount)} {unit}；"
+              "这部分差别来自要求回报，不是现金流。")
     print("- 情景对应：" + "；".join(f"甲“{x['name']}”（{x['probability']:g}%）对乙“{y['name']}”（{y['probability']:g}%）"
                                 for x, y in zip(a["scenarios"], b["scenarios"])) + "。")
     print()
@@ -113,19 +115,29 @@ def main():
     print(f"| 起点：甲 | {money(r['start'])} | | |")
     for (name, v, d), (_, alone) in zip(r["steps"], r["alone"]):
         print(f"| {name} | {money(v)} | {d:+,.2f} | {alone:+,.2f} |")
-    print(f"| 终点：乙 | {money(r['end'])} | **{r['end'] - r['start']:+,.2f}** | |")
+    print(f"| 终点：乙 | {money(r['end'])} | **{r['difference']:+,.2f}** | |")
     print()
     print(f"- 只取乙比甲乐观的几组：{money(r['high'])}；只取乙比甲悲观的几组：{money(r['low'])}。真正的分歧有这么宽。")
-    near = abs(r["end"] / r["start"] - 1) < 0.05
-    wide = (r["high"] - r["low"]) / abs(r["start"]) > 0.10
-    if near and wide:
+    if r["offset"]:
         print("- **总数接近，是几处分歧互相抵消的结果，不能当成互相印证。** 逐项回原文，能用事实定的先定下来。")
-    elif near:
+    elif r["near"]:
         print("- 总数接近，各组的差别也都不大。再问一句：两边是不是共用了同一份材料、同一个假设？")
     else:
-        big = max(r["alone"], key=lambda x: abs(x[1]))
+        big = r["big"]
         print(f"- 差别最大的一组是“{big[0]}”（单独换 {big[1]:+,.2f}），先去查它的依据。")
     print("- 一步步换的数字和先后顺序有关，单独换的加起来也不正好等于总差额；看大小和方向就够了。")
+
+
+def main():
+    setup_output()
+    ap = argparse.ArgumentParser(description="价值桥：两份估值差在哪里")
+    ap.add_argument("a", help="甲的输入文件")
+    ap.add_argument("b", help="乙的输入文件")
+    ap.add_argument("--rate", type=above_zero, help="统一用的要求回报（百分数），不写就用甲的")
+    args = ap.parse_args()
+    a, raw = load(args.a), load(args.b)
+    rate = whole_percent(args.rate, "--rate ") if args.rate else a["required_return"]
+    print_bridge(bridge_result(a, raw, rate))
 
 
 if __name__ == "__main__":
