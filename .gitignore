@@ -1,0 +1,12 @@
+# 你自己的档案、持仓、研究都在这里，不进 git，也不会被上传
+我的/*
+!我的/README.md
+
+# 脚本取回来的行情缓存
+tools/data/
+
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+desktop.ini

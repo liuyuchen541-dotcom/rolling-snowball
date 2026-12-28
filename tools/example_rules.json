@@ -1,0 +1,63 @@
+{
+  "说明": "示例参数，是作者 2026 年用过的一版写法，不是推荐，各项含义见 tools/README.md。想清楚以后，复制成 我的/指数规则.json，换成自己的数；读者明确说“就这样定”了，再把 status 改成“现行”，confirmed_on 写确认那天的日期（如 2026-12-28）。没有这两样，脚本只当演示。",
+  "status": "示例",
+  "confirmed_on": "",
+  "indices": [
+    {
+      "name": "中证A500（宽基示例）",
+      "type": "drawdown",
+      "price_index": "000510",
+      "total_return_index": "000510CNY010",
+      "price_from": "2024",
+      "valuation_index": "000906",
+      "valuation_start": "20110628",
+      "valuation_note": "中证800，A500 自己的市盈率历史太短",
+      "rulers": ["pe", "earnings_gap"],
+      "recent_days": 1215,
+      "tiers": [5, 10, 20, 30, 40],
+      "units_per_point": 1,
+      "multipliers": [[75, 3], [50, 1]],
+      "daily_cap": 20,
+      "monthly_extra": {"score": 75, "units": 20},
+      "review_below": 10
+    },
+    {
+      "name": "红利低波100（红利示例）",
+      "type": "drawdown",
+      "price_index": "930955",
+      "total_return_index": "H20955",
+      "price_from": "2016",
+      "valuation_start": "20170526",
+      "rulers": ["pe", "earnings_gap", "dividend", "dividend_gap"],
+      "recent_days": 1215,
+      "tiers": [5, 10, 15, 20, 30],
+      "units_per_point": 1,
+      "multipliers": [[25, 1]],
+      "daily_cap": 20,
+      "dividend_stress": 10,
+      "review_below": 10
+    },
+    {
+      "name": "人工智能（行业示例）",
+      "type": "position",
+      "price_index": "930713",
+      "price_from": "2015",
+      "valuation_start": "20150716",
+      "rulers": ["pe", "cyclical_pe", "earnings_gap"],
+      "recent_days": 1215,
+      "bounds": [25, 40, 55, 70, 90],
+      "weights": [0, 25, 50, 75, 100, 150],
+      "hysteresis": 5,
+      "reentry": 50,
+      "tolerance": 15,
+      "earnings_check": [-10, 50]
+    }
+  ],
+  "sp500": {
+    "tiers": [10, 20, 30, 40],
+    "units_per_point": 1,
+    "brake": 25,
+    "review_cape": 44,
+    "quarterly": [[75, 1.5], [25, 1], [0, 0.5]]
+  }
+}
