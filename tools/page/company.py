@@ -100,29 +100,34 @@ def price_plot(result, target, unit, stamp):
     axis = ""
     for j in range(5):
         a = top-(top-bottom)*j/4
-        axis += f'<i class="guide" style="--y:{25*j}%"></i><span class="yaxis" style="--y:{25*j}%">{a:g}%</span>'
+        # 门槛占纵轴两行。紧邻的普通刻度让位，避免把标签压到曲线上。
+        if abs(25*j - y(rate)) >= 14:
+            axis += f'<i class="guide" style="--y:{25*j}%"></i><span class="yaxis" style="--y:{25*j}%">{a:g}%</span>'
     for j in range(3):
         axis += f'<span class="tick" style="left:{50*j}%;transform:translateX(-{50*j}%)">{money(lo+(hi-lo)*j/2)}</span>'
-    axis += f'<i class="guide top" style="--y:{y(rate)}%"></i><span class="hurdle" style="top:{y(rate)}%">门槛 {rate:g}%</span>'
+    axis += f'<i class="guide top" style="--y:{y(rate)}%"></i><span class="hurdle" style="top:{y(rate)}%" aria-label="门槛 {rate:g}%">门槛<br>{rate:g}%</span>'
     axis += f'<i class="spotline" style="left:{x(price)}%"></i><b class="spot" style="left:clamp(48px,{x(price)}%,100% - 48px)">现价 {price:g}</b>'
     if lo <= center <= hi:
         axis += f'<i class="anchor" style="left:{x(center)}%;top:{y(rate)}%"></i>'
     visibility = "hidden" if annual is None else ""
+    pin = f'--x:{x(price)}%;--y:{y(annual) if annual is not None else 0}%'
+    original_pin = f'<i class="pin originalPin" style="{pin}"></i>' if annual is not None else ""
     floor = max(lo,min(.01,price))
     tables = table(["买价","相当于加权价值的","加权年回报","最差情景的年回报"],
                    [(money(p),f"{ratio:.0%}",pct(a),pct(low)) for p,ratio,a,low in result["prices"]])
     tables += table(["要求回报"]+[e(s["name"]) for s in case["scenarios"]]+["加权"],
                     [[f"{r:g}%"]+[money(a) for a in vals]+[money(avg)] for r,vals,avg in result["rates"]])
-    explain = "长期年回报约 "+pct(annual) if annual is not None else "长期年回报算不出"
+    no_rate = "从最高永续增速再加 0.05 个百分点算到 60%，没有找到与买价对应的年回报。"
+    explain = "长期年回报约 "+pct(annual) if annual is not None else "长期年回报算不出。" + no_rate
     reach = f"要到 {rate:g}%，得 {money(center)} {unit}以下。" if center > 0 else f"加权下来每股是 {money(center)} {unit}，什么价都到不了 {rate:g}%。"
     big = f"<b>{money(center)}</b> {unit}以下" if center > 0 else "<b>没有</b>"
-    return f"""<article class="card price wide"><div class="between"><h2>买价和长期年回报</h2><small>现价 {price:g} {unit}（{stamp}）</small></div>
+    return f"""<article class="card price wide" data-no-rate="{no_rate}"><div class="between"><h2>买价和长期年回报</h2><small>现价 {price:g} {unit}（{stamp}）</small></div>
 <div class="legend">{legend}</div><div class="return" data-scale="{packed([lo,hi,bottom,top])}">
 {axis}<svg class="graph" viewBox="0 0 1000 400" preserveAspectRatio="none"><g class="trace">{paths}</g></svg>
-<i class="pin" {visibility} style="--x:{x(price)}%;--y:{y(annual) if annual is not None else 0}%"></i></div>
+<i class="pin" {visibility} style="{pin}"></i>{original_pin}</div>
 <div class="control interactive">买价<input type="range" aria-label="拖动买价" min="{floor}" max="{hi}" step="any" value="{price:.10g}">
 <input type="number" aria-label="填写买价" min="{floor}" max="{hi}" step="any" value="{price:.10g}">{unit}<output>{pct(annual)}</output></div>
-<p>{price:g} {unit}买，{explain}；{reach}</p>
+<p>{price:g} {unit}买，{explain}{"；" if annual is not None else ""}{reach}</p>
 {fold(tables,"买价和要求回报原表")}</article>
 <article class="card target"><h2>到 {rate:g}% 的买价</h2>
 <svg class="symbol" viewBox="0 0 120 120" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="3"><circle cx="60" cy="60" r="53"/><circle cx="60" cy="60" r="34"/><circle cx="60" cy="60" r="15"/><path d="M60 60L113 7M91 7H113V29"/></g></svg>

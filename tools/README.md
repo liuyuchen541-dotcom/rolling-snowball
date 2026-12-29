@@ -116,3 +116,11 @@ python tools/dashboard.py --price 青禾水壶=19.6 --holding 人工智能=75   
 - **第二份独立估值还没封存的，先别生成：** 页面会把写好的那一份也摆出来，两份就不独立了。
 - **到了研究价，页面也只写“待核验”，** 要先按 [流程 4](../流程/4_定规则与跟踪.md) 查原因。规则正文里的例外和公司公告，它都看不到。
 - **不会自己更新。** 上午生成的，过了北京时间 15:00 要重新生成；隔了天也要。过期的页面会把“买几份”收起来。
+
+改过看板的，可以在项目根目录复查。前两条只用 Python 就能跑，部分测试在缺少 Node 或对应日期的行情缓存时会跳过。第三条可选，需要 Node 18 以上和本机的 Chrome 或 Edge，用独立的临时浏览器配置检查演示页的排版、操作、打印和过期提示。
+
+```bash
+python -B -m unittest discover -s tools/tests
+python -B tools/dashboard.py --demo
+node tools/tests/check_browser.mjs "浏览器可执行文件的路径"
+```

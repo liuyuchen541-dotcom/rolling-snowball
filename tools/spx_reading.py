@@ -21,8 +21,8 @@ import io
 import os
 
 from common import (EXAMPLE_RULES, above_zero, beijing_now, confirmed, get_json, history, http_get, last_weekday, load_json,
-                    multiplier, format_order, order_result, pct_low, read_bought, rule_file, setup_output, split_list, stop, tencent,
-                    together, zero_or_more)
+                    multiplier, due_units, unit_text, format_order, order_result, pct_low, read_bought, rule_file, setup_output, split_list, stop, tencent,
+                    together, read_units)
 
 WINDOW = 252                 # 一年的交易日数
 MONTHS = 240                 # 席勒便宜度和近 20 年每个月比
@@ -197,7 +197,7 @@ def spx_result(rows, months, rule, active, own_cape=None, bought=None, used=0, t
     line = hist[len(hist) - int(len(hist) * brake // 100)] if braked else None
     levels = {t: dict(v, since=v["rearm"] or rows[0][0], distance=1 - v["level"] / price)
               for t, v in view.items()}
-    due = {t: rule["units_per_point"] * t if view[t]["trig"] and view[t]["below"] and not braked else 0 for t in tiers}
+    due = due_units(dict(tiers=view), rule["units_per_point"], 0 if braked else 1)
     order = order_result(due, bought, used, rule.get("daily_cap"), active, stale)
     return dict(rule=rule, day=day, price=price, high=high, high_day=high_day, drop=1 - price / high,
                 cape=cape, source=None if own_cape else months[-1], cheap=cheap, braked=braked, line=line, history=past[-MONTHS:],
@@ -234,7 +234,7 @@ def print_spx(result, x=None):
     if result["review"]:
         print(f"- **席勒超过 {rule['review_cape']:g}：专门复核一次，要不要卖出手动买进的部分。** 复核不等于卖。")
     print()
-    money = (lambda u: f"{u:g} 份" + (f"（{u * x:,.0f} 元）" if x else ""))
+    money = (lambda u: f"{unit_text(u)} 份" + (f"（{float(u) * x:,.0f} 元）" if x else ""))
     print("| 档位 | 对应点位 | 状态 | 按规则一共该有 | 从哪天以后算本轮 |" + (" 本轮已买 | 还差 |" if show_bought else ""))
     print("| --- | ---: | --- | ---: | --- |" + (" ---: | ---: |" if show_bought else ""))
     for t in view:
@@ -248,7 +248,7 @@ def print_spx(result, x=None):
         owed = "—" if not v["trig"] else "待核验" if stale else money(due[t])
         since = "—" if not v["trig"] else show(v["rearm"]) if v["rearm"] else f"{show(v['since'])}（数据从这天起，没有重新生效过）"
         print(f"| 跌 {t:g}% | {v['level']:,.0f} | {state} | {owed} | {since} |"
-              + (f" {bought.get(t, 0):g} 份 | {'待核验' if stale else f'{missing:g} 份'} |" if show_bought else ""))
+              + (f" {unit_text(bought.get(t, 0))} 份 | {'待核验' if stale else f'{unit_text(missing)} 份'} |" if show_bought else ""))
     print()
     if stale:
         print("- 每季定投买几倍：待核验。")
@@ -265,7 +265,7 @@ def main():
     ap.add_argument("--cape", type=above_zero, help="自己填今天的席勒市盈率")
     ap.add_argument("--etf", nargs="*", default=[], help="国内场内标普 ETF 代码，如 sh513500 sz159612")
     ap.add_argument("--bought", nargs="*", help="对过账本：本轮每档已买几份，含今天已经下、没撤的单，如 10=10；一分没买写 0")
-    ap.add_argument("--today", type=zero_or_more, default=0, help="今天已经下了几份（要已经算在 --bought 里），规则里有每天上限时用")
+    ap.add_argument("--today", type=read_units, default=0, help="今天已经下了几份（要已经算在 --bought 里），规则里有每天上限时用")
     ap.add_argument("--offline", action="store_true", help="不联网，用上一次的缓存")
     args = ap.parse_args()
     rule, active = load_rule()

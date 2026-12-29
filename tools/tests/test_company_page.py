@@ -147,6 +147,15 @@ class CompanyPage(unittest.TestCase):
             self.assertNotRegex(html,r"https?://|<script src")
             self.assertIn("default-src 'none'",html)
 
+    def test_explain_missing_annual_return(self):
+        case = variant(1)
+        case["price"] = .01
+        result = v.valuation_result(case)
+        self.assertIsNone(result["annual"])
+        html = page.price_plot(result, None, "元", "演示")
+        self.assertIn("长期年回报算不出。从最高永续增速再加 0.05 个百分点算到 60%", html)
+        self.assertNotIn("originalPin", html)
+
     def test_escape_and_gaps(self):
         case = variant(1)
         evil = "</script><script>alert(1)</script>"

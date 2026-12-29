@@ -9,6 +9,7 @@
   const cells=all('tbody td:last-child',trial),plot=$('.return',panel),pin=$('.pin',plot);
   const [lo,hi,bottom,top]=JSON.parse(plot.dataset.scale);
   const [slider,input]=all('.price input',panel),output=$('output',panel);
+  const noRate=$('.price',panel).dataset.noRate;
   const digits=Math.max(0,-Math.ceil(Math.log10((hi-lo)/1000)));
   const original=cells.map(cell=>cell.textContent),initial=output.textContent,style=pin.style.cssText,hidden=pin.hidden;
   const tests=JSON.parse(panel.dataset.tests);
@@ -17,22 +18,28 @@
   }
   const bases=controls.map(el=>$('span',el).textContent);
   function reset(){
-   all('input',panel).forEach(el=>el.value=el.defaultValue);
+   all('input',panel).forEach(el=>{
+    el.value=el.defaultValue;
+    delete el.dataset.last;
+   });
    controls.forEach((el,i)=>$('span',el).textContent=bases[i]);
    cells.forEach((cell,i)=>cell.textContent=original[i]);
+   output.classList.remove('explainRate');
    output.textContent=initial;pin.style.cssText=style;pin.hidden=hidden;
    message.textContent='';
   }
   panel.addEventListener('restore',reset);
   $('button',trial).onclick=reset;
   function priceUpdate(el){
+   output.classList.add('explainRate');
    if(el.value===''||!el.validity.valid){output.textContent='请填图中范围内的买价';pin.hidden=true;return}
    // 拖出来的价取整，填的价照原样算。
    const price=el===slider?Math.max(+el.min,Math.min(+el.max,+(+el.value).toFixed(digits))):Number(el.value);
    slider.value=price;
    if(el===slider)input.value=price;
    const annual=calculate(c,price)[1];
-   output.textContent=rate(annual);
+   output.textContent=annual===null?'算不出。'+noRate:rate(annual);
+   output.classList.toggle('explainRate',annual===null);
    pin.hidden=annual===null;
    pin.style.setProperty('--x',100*(price-lo)/(hi-lo)+'%');
    if(annual!==null)pin.style.setProperty('--y',100*(top-annual)/(top-bottom)+'%');
@@ -42,7 +49,14 @@
   function update(note){
    const moves={};
    for(const row of controls){
-    const delta=+$('[type=number]',row).value;
+    const num=$('[type=number]',row);
+    if(num.value===''||!num.validity.valid){
+     $('span',row).textContent='—';
+     message.textContent='请填好变化量，离开输入框会恢复上次有效值。';
+     cells.forEach(cell=>cell.textContent='—');
+     return;
+    }
+    const delta=+num.value;
     moves[row.dataset.key]=delta;
     $('span',row).textContent=String(+(+row.dataset.base+delta).toFixed(6));
    }
@@ -53,16 +67,17 @@
    }
    const values=calculate(changed);
    cells.forEach((cell,i)=>cell.textContent=i===1?rate(values[i]):fmt(values[i],2));
-   message.textContent=note+(values[1]===null?'按现价在脚本的回报范围内找不到解。':'');
+   message.textContent=note+(values[1]===null?noRate:'');
   }
   controls.forEach(row=>{
    const [range,num]=all('input',row);
    function change(el){
-    if(el.value==='')return;
+    if(el.value===''){update('');return}
     const key=row.dataset.key,raw=Number(el.value),min=+num.min,max=+num.max,width=+row.dataset.width;
     const v=Math.max(min,Math.min(max,key==='fade_years'?Math.round(raw):raw));
     range.value=v;
     if(el!==num||raw!==v)num.value=v;
+    num.dataset.last=num.value;
     let note='';
     if(v<=+range.min&&min>-width||v>=+range.max&&max<width){
      note=({payout:'所有情景分红率须在 0% 到 100% 之间。',fade_years:'过渡期须为 0 到 60 整年。',
@@ -72,7 +87,12 @@
     update(note);
    }
    range.oninput=()=>change(range);num.oninput=()=>change(num);
-   num.onblur=()=>{if(num.value==='')change(range)};
+   num.onblur=()=>{
+    if(num.value===''){
+     num.value=num.dataset.last??num.defaultValue;
+     change(num);
+    }
+   };
   });
  }
  for(const panel of all('.manuscript')){
@@ -84,8 +104,12 @@
  function restore(firm){
   all('.manuscript',firm).forEach(el=>el.dispatchEvent(new Event('restore')));
  }
+ const drafts=new Map();
  function choose(firm){
-  for(const f of firms){restore(f);f.hidden=f!==firm}
+  for(const f of firms){
+   if(!f.hidden||f===firm)drafts.get(f)(0);
+   f.hidden=f!==firm;
+  }
   if(picker)picker.value=firm.id;
  }
  for(const firm of firms){
@@ -95,8 +119,8 @@
    buttons.forEach((btn,j)=>btn.setAttribute('aria-pressed',i===j));
    all('.draft',firm).forEach((d,j)=>d.hidden=i!==j);
   }
+  drafts.set(firm,show);
   buttons.forEach((button,i)=>button.onclick=()=>show(i));
-  show(0);
   firm.addEventListener('chooseFirm',()=>choose(firm));
  }
  if(picker)picker.onchange=()=>choose(document.getElementById(picker.value));

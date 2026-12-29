@@ -15,8 +15,19 @@ pages.forEach((page,i)=>{
  all('.parts i',page).forEach((el,k)=>el.style.setProperty('--n',k%5));
 });
 root.classList.add('js');enter(current);
+let activePlot;
+function dismissTip(){
+ if(!activePlot)return;
+ $('.tip',activePlot).hidden=$('.cursor',activePlot).hidden=true;
+ activePlot=null;
+}
+document.addEventListener('pointerdown',e=>{
+ if(activePlot&&!activePlot.contains(e.target))dismissTip();
+});
+window.addEventListener('resize',dismissTip);
 const picker=$('#picker');
 function choose(){
+ dismissTip();
  all('[data-group]').forEach(el=>el.hidden=el.dataset.group!==picker.value);
  const plot=$('#overview .series:not([hidden]) .plotgrid:not([hidden])');
  if(plot)redraw(plot);
@@ -27,6 +38,7 @@ function redraw(el){
  setTimeout(()=>el.classList.remove('replot'),650);
 }
 function visit(id){
+ dismissTip();
  const dest=document.getElementById(id), page=dest.closest('main'), n=pages.indexOf(page);
  clearTimeout(pending);
  $('nav').style.setProperty('--index',n);
@@ -38,6 +50,10 @@ function visit(id){
    dest.dispatchEvent(new Event('chooseFirm'));window.scrollTo(0,0);
   }else if(dest===page)window.scrollTo(0,0);
   else dest.scrollIntoView({block:'start'});
+  if(dest!==page){
+   const heading=$('h1',dest)||dest;
+   heading.tabIndex=-1;heading.focus({preventScroll:true});
+  }
  };
  if(page===current||reduced.matches)finish();
  else{current.classList.add('leaving');pending=setTimeout(finish,150)}
@@ -54,6 +70,7 @@ all('.chart').forEach(chart=>{
  const buttons=all('.switch button',chart);
  buttons.forEach((b,k)=>b.onclick=()=>{
   if(b.getAttribute('aria-pressed')==='true')return;
+  dismissTip();
   buttons.forEach((a,j)=>a.setAttribute('aria-pressed',j===k));
   all('.series',chart).forEach(g=>all('.plotgrid',g).forEach((p,j)=>p.hidden=k!==j));
   const plot=$('.series:not([hidden]) .plotgrid:not([hidden])',chart);
@@ -64,6 +81,8 @@ all('.plot').forEach(plot=>{
  const points=JSON.parse(plot.dataset.points),tip=$('.tip',plot),cursor=$('.cursor',plot);
  let index=points.length-1;
  function display(j){
+  if(activePlot!==plot)dismissTip();
+  activePlot=plot;
   index=Math.max(0,Math.min(j,points.length-1));
   const [d,v,t]=points[index], x=index/Math.max(points.length-1,1)*plot.clientWidth;
   tip.hidden=cursor.hidden=false;cursor.style.left=x+'px';
@@ -73,9 +92,11 @@ all('.plot').forEach(plot=>{
  }
  function move(e){display(Math.round((e.clientX-plot.getBoundingClientRect().left)/plot.clientWidth*(points.length-1)))}
  plot.onpointerdown=plot.onpointermove=move;
- plot.onblur=plot.onpointerleave=()=>tip.hidden=cursor.hidden=true;
+ function hide(){if(activePlot===plot)dismissTip()}
+ plot.onblur=plot.onpointercancel=hide;
+ plot.onpointerleave=e=>{if(e.pointerType!=='touch')hide()};
  plot.onkeydown=e=>{
-  if(e.key==='Escape')plot.onblur();
+  if(e.key==='Escape')hide();
   if(['ArrowRight','ArrowLeft','Home','End'].includes(e.key)){
    e.preventDefault();display(e.key==='Home'?0:e.key==='End'?points.length-1:index+(e.key==='ArrowRight'?1:-1));
   }

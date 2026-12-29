@@ -9,6 +9,7 @@ import bisect
 import concurrent.futures
 import contextlib
 import datetime as dt
+from decimal import Decimal
 import json
 import os
 import re
@@ -348,13 +349,19 @@ def rule_file():
     """先读 我的/指数规则.json，没有就用示例。返回 (内容, 是不是读者自己的)。"""
     mine = os.path.join(MINE, "指数规则.json")
     own = os.path.exists(mine)
-    return load_json(mine if own else EXAMPLE_RULES), own
+    return load_json(mine if own else EXAMPLE_RULES, written), own
 
 
-def load_json(path):
+def written(pairs):
+    """写成 null 的当作没写。status 和 confirmed_on 除外：某一条写成 null，是说这一条还没确认，
+    不能当成没写、改用最外层的确认日期。"""
+    return {k: v for k, v in pairs if v is not None or k in ("status", "confirmed_on")}
+
+
+def load_json(path, hook=None):
     try:
         with open(path, encoding="utf-8-sig") as fh:
-            return json.load(fh)
+            return json.load(fh, object_pairs_hook=hook)
     except (OSError, ValueError) as exc:
         stop(f"文件读不出来：{path}（{exc}）。")
 
@@ -444,9 +451,37 @@ def tier_view(days, series, tiers, window=WINDOW):
     return dict(tiers=view, high=high, high_day=days[-window:][recent.index(high)], now=now, drop=1 - now / high)
 
 
+def quantity(number):
+    """按录入的十进制份数计算，避免把二进制浮点尾差当成一笔新订单。"""
+    return Decimal(str(number))
+
+
+def unit_value(n):
+    """沿用原来的数值接口。转成浮点会丢份数时保留十进制。"""
+    value = float(n)
+    return value if quantity(value) == n else n
+
+
+def read_units(text):
+    """命令行读份数，同一笔在 --bought、--monthly、--today 里精度一致。"""
+    zero_or_more(text)
+    n = quantity(text)
+    if n < 0 or +n != n:
+        raise argparse.ArgumentTypeError("份数为负或有效数字太多，请核对")
+    return unit_value(n)
+
+
+def unit_text(n):
+    """份数不能用 :g 截成六位有效数字，否则可能超过当天上限。"""
+    text = format(quantity(n), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 def due_units(view, per_point, times):
     """这个时点每一档一共该有几份：触发过、现在还在档位下面的才有。"""
-    return {t: per_point * t * times if v["trig"] and v["below"] else 0 for t, v in view["tiers"].items()}
+    each = quantity(per_point) * quantity(times)
+    return {t: unit_value(each * quantity(t)) if v["trig"] and v["below"] else 0
+            for t, v in view["tiers"].items()}
 
 
 def read_bought(values, tiers):
@@ -463,7 +498,10 @@ def read_bought(values, tiers):
         if tier is None or tier in out:
             stop(f"--bought 里的“{word}”看不懂。写“档位=本轮已买几份”，如 --bought 5=5 10=10；"
                  f"这条规则的档位是 {'、'.join(f'{t:g}' for t in tiers)}；本轮一分没买，写 --bought 0。")
-        out[tier] = float(m.group(2))
+        try:
+            out[tier] = read_units(m.group(2))
+        except argparse.ArgumentTypeError as exc:
+            stop(str(exc))
     if not out:
         stop("--bought 后面要写每档本轮已买几份，如 --bought 5=5 10=10；一分没买，写 --bought 0。")
     return out
@@ -472,12 +510,13 @@ def read_bought(values, tiers):
 def still_to_buy(due, bought, room=None):
     """每一档单独算还差几份，最少是 0：某一档买多了，不拿去抵别的档。room 是今天还能买几份，从浅的档开始买，买满为止。
     返回 ({档位: 还差几份}, {档位: 今天买几份})。"""
-    short = {t: max(0, d - bought.get(t, 0)) for t, d in due.items()}
-    left, today = sum(short.values()) if room is None else max(0, room), {}
+    short = {t: max(0, quantity(d) - quantity(bought.get(t, 0))) for t, d in due.items()}
+    left = sum(short.values()) if room is None else max(0, quantity(room))
+    today = {}
     for t in sorted(short):
         today[t] = min(short[t], left)
         left -= today[t]
-    return short, today
+    return ({t: unit_value(n) for t, n in short.items()}, {t: unit_value(n) for t, n in today.items()})
 
 
 MONTHLY = float("inf")   # 每月另买，当成排在最后的一档：档位先买，剩下的上限才轮到它
@@ -492,15 +531,16 @@ def order_result(due, bought, used, cap, active, stale=None):
     bought 账本里每档已经买的（None 是没填，里面没有 MONTHLY 是没填这个月另买过几份）；
     used 今天一共下了几份（已经算在 bought 里，这里只用来扣每天的上限）；cap 每天最多几份；
     active 是不是读者确认过的现行规则；stale 数据为什么不能用（None 是能用）。"""
-    total, monthly = sum(due.values()), due.get(MONTHLY)
+    total, monthly = unit_value(sum(map(quantity, due.values()))), due.get(MONTHLY)
     short = today = gap = buy = rest = None
     if bought is not None:
-        short, today = still_to_buy(due, bought, None if cap is None else cap - used)
+        short, today = still_to_buy(due, bought, None if cap is None else quantity(cap) - quantity(used))
         if monthly and MONTHLY not in bought:
             short[MONTHLY] = None
         elif not stale:
-            gap, buy = sum(short.values()), sum(today.values())
-            rest = gap - buy
+            needed = sum(map(quantity, short.values()))
+            allocated = sum(map(quantity, today.values()))
+            gap, buy, rest = unit_value(needed), unit_value(allocated), unit_value(needed - allocated)
     if stale:
         code, status, reason = "stale", "待核验", stale
     elif not total:
@@ -539,7 +579,7 @@ def format_order(result, show):
         return [f"{head}**待核验**。{stale}上面是旧读数，不能当成今天的，也不给份数。"]
     if code == "empty":
         return [f"{head}今天没有要手动买的档位" + ("。定投照旧，和手动买分开算。" if active else "。")]
-    plan = f"按规则一共该有 {show(total)}" + (f"，其中每月另买 {monthly:g} 份" if monthly else "") + "。"
+    plan = f"按规则一共该有 {show(total)}" + (f"，其中每月另买 {unit_text(monthly)} 份" if monthly else "") + "。"
     if code == "ledger":
         return [f"{head}{plan}**今天该买几份，要先对账本：** 每一档各算“该有的 − 本轮这一档已经买的”，"
                 "最少是 0，再加起来；某一档买多了，不拿去抵别的档。",
@@ -548,13 +588,13 @@ def format_order(result, show):
                 + "账本读不到，结论就是“待核验”。"]
     if code == "monthly":
         return [f"{head}{plan}**还差一个数：** 每月另买，这个月已经买了几份？数好账本，加上它再跑一次，没买过写 `--monthly 0`。"]
-    limit = "" if cap is None else f"每天最多 {show(cap)}，今天已经下了 {used:g} 份。"
+    limit = "" if cap is None else f"每天最多 {show(cap)}，今天已经下了 {unit_text(used)} 份。"
     if code == "complete":
         return [f"{head}该有的 {show(total)}都买齐了，今天不动。"]
     if code == "limit":
         return [f"{head}还差 {show(gap)}，但是{limit}今天不再买，下个交易日按最新数据重算。"]
-    each = "、".join(f"{tier_name(t)} {today[t]:g} 份" for t in sorted(today) if today[t])
-    rest = f"剩下的 {result['rest']:g} 份，下个交易日按最新数据重算，再接着买。" if result["rest"] else ""
+    each = "、".join(f"{tier_name(t)} {unit_text(today[t])} 份" for t in sorted(today) if today[t])
+    rest = f"剩下的 {unit_text(result['rest'])} 份，下个交易日按最新数据重算，再接着买。" if result["rest"] else ""
     return [f"{head}**今天买 {show(buy)}**（{each}）。{limit}{rest}下单前再看一眼：基本面有没有变坏，规则里有没有写明的例外。"]
 
 

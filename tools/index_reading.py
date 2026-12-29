@@ -17,10 +17,10 @@
 import argparse
 import bisect
 
-from common import (MONTHLY, RECENT, WINDOW, above_zero, beijing_now, cgb10y, clean, confirmed, csindex, due_units, fill_pe, history,
+from common import (MONTHLY, RECENT, WINDOW, above_zero, beijing_now, cgb10y, clean, confirmed, csindex, due_units, unit_text, fill_pe, history,
                     index_live, last_weekday, longest_gap, may_be_open, multiplier, format_order, order_result, pct_high, pct_low, read_bought,
                     rule_file, setup_output, show_day, solve, stop, tier_view, together, walk_levels, yearly_dividend,
-                    yield_lookup, zero_or_more)
+                    yield_lookup, read_units)
 
 RULERS = {   # 名字 → (说明, 数越大越便宜吗, 和国债比吗)
     "pe": ("市盈率", False, False),
@@ -336,7 +336,7 @@ def print_drawdown(result, unit=None):
         print(f"- 最近收盘（{show_day(close['day'])}）那时：低 {close['view']['drop']:.1%}，便宜度 "
               + "、".join(f"{x:.1f}" for x in close["scores"]) + f"，{close['times']:g} 倍。收盘和盘中各算一遍，每一档取该有的较大的那个。")
     print()
-    money = (lambda u: f"{u:g} 份" + (f"（{u * unit:,.0f} 元）" if unit else ""))
+    money = (lambda u: f"{unit_text(u)} 份" + (f"（{float(u) * unit:,.0f} 元）" if unit else ""))
     print("| 档位 | 对应指数点位 | 状态 | 按规则一共该有 | 从哪天以后算本轮 |" + (" 本轮已买 | 还差 |" if show_bought else ""))
     print("| --- | ---: | --- | ---: | --- |" + (" ---: | ---: |" if show_bought else ""))
     for t in rule["tiers"]:
@@ -346,7 +346,7 @@ def print_drawdown(result, unit=None):
         missing = order["short"][t] if show_bought and not stale else None
         owed = "—" if not hit else "待核验" if stale else money(due[t])
         print(f"| 跌 {t:g}% | {row['level']:,.0f} | {tier_state(t, close, today, row['distance'])} | {owed} | {since if hit else '—'} |"
-              + (f" {bought.get(t, 0):g} 份 | {'待核验' if stale else f'{missing:g} 份'} |" if show_bought else ""))
+              + (f" {unit_text(bought.get(t, 0))} 份 | {'待核验' if stale else f'{unit_text(missing)} 份'} |" if show_bought else ""))
     print()
     extra = rule.get("monthly_extra")
     if extra:
@@ -489,8 +489,8 @@ def main():
     ap.add_argument("--unit", type=above_zero, help="一份等于多少元；不给就只报份数")
     ap.add_argument("--offline", action="store_true", help="不联网，用上一次的缓存")
     ap.add_argument("--bought", nargs="*", help="对过账本：本轮每档已买几份，含今天已经下、没撤的单，如 5=5 10=10；一分没买写 0")
-    ap.add_argument("--monthly", type=zero_or_more, help="每月另买的条件满足时才用：这个月已经另买了几份，含今天的；没买过写 0")
-    ap.add_argument("--today", type=zero_or_more, default=0,
+    ap.add_argument("--monthly", type=read_units, help="每月另买的条件满足时才用：这个月已经另买了几份，含今天的；没买过写 0")
+    ap.add_argument("--today", type=read_units, default=0,
                     help="今天一共下了几份，档位和每月另买都算，只用来扣每天的上限；它们也要分别算进 --bought 和 --monthly")
     args = ap.parse_args()
     rules, own = load_rules()

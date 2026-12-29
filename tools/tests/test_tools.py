@@ -186,6 +186,22 @@ class Confirmed(unittest.TestCase):
         finally:
             index_reading.rule_file, spx_reading.rule_file = real
 
+    def test_null_means_not_written_but_never_confirms(self):
+        """每天上限写成 null 就是没有上限；某一条的确认日期写成 null，是还没确认，不能改用最外层的。"""
+        with open(common.EXAMPLE_RULES, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data.update(status="现行", confirmed_on="2026-01-01")
+        optional = ["daily_cap", "monthly_extra", "valuation_index", "total_return_index"]
+        data["indices"][0].update(dict.fromkeys(optional))
+        data["indices"][1]["confirmed_on"] = data["indices"][2]["status"] = data["sp500"]["confirmed_on"] = None
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(common, "MINE", folder):
+            with open(os.path.join(folder, "指数规则.json"), "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            rules, _ = index_reading.load_rules()
+            self.assertFalse(spx_reading.load_rule()[1])
+        self.assertEqual([r["active"] for r in rules], [True, False, False])
+        self.assertEqual([k for k in optional if k in rules[0]], [])
+
 
 class TwoMoments(unittest.TestCase):
     """最近收盘和今天盘中各算一遍，每一档取该有的较大的那个。"""

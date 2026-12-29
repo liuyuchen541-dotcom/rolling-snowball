@@ -35,7 +35,7 @@ def cells(line):
 def sections(text):
     depth = 0
     for n, line in enumerate(text.lstrip("\ufeff").splitlines(), 1):
-        title = re.match(r"^(#{1,6})(?!#)", line.strip())
+        title = re.match(r"^(#{1,6})(?!#)", clean(line))
         if title:
             level = len(title[1])
             if level <= depth:
@@ -43,9 +43,7 @@ def sections(text):
             if not depth and "指数基金" in clean(line):
                 depth = level
                 yield n, None
-                continue
-            if "|" not in clean(line):
-                continue
+            # 标题也可能记着更正或份数，仍要走表外文字检查。
         if depth:
             yield n, clean(line)
 
@@ -121,7 +119,8 @@ def count(book, specs, today):
         label = row["档位"]
         m = re.fullmatch(r"跌?(\d+(?:\.\d+)?)%(?:档|补足)?", label)
         tier = c.MONTHLY if label in ("月度", "每月另买") else float(m[1]) if m else None
-        amount = positive(row["份数"].removesuffix("份"))
+        raw_amount = row["份数"].removesuffix("份")
+        amount = c.quantity(raw_amount) if positive(raw_amount) else None
         for spec in specs:
             name, since = spec["name"], spec["since"]
             if len(owners) == 1 and name not in owners:
@@ -144,8 +143,8 @@ def count(book, specs, today):
                 reason = "指数名称或代码对不上，请核对所有指数"
             elif not (spec.get("monthly") if tier == c.MONTHLY else tier in since):
                 reason = "档位和规则对不上"
-            elif not amount:
-                reason = "份数不是一个正数"
+            elif not amount or +amount != amount:
+                reason = "份数不是一个正数或有效数字太多"
             elif row["状态"] not in ("已成交", "已下单"):
                 reason = "状态读不准"
             elif month if tier == c.MONTHLY else day > since[tier]:
@@ -160,6 +159,9 @@ def count(book, specs, today):
                                        "它要是更正别的行的，被更正的那一行也改成‘已撤’。新记的那一行，不要再写‘更正’两个字。"))
             if reverse:
                 item["warnings"].append((n, row["下单日期"]+" 这一行没有算进这一轮，看看年份有没有写错"))
+    for item in result.values():
+        item["used"] = c.unit_value(item["used"])
+        item["bought"] = {t: c.unit_value(n) for t, n in item["bought"].items()}
     return result
 
 

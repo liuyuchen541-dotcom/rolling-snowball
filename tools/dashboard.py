@@ -1,5 +1,6 @@
 """生成一份可离线打开的看板。每只指数独立取数，账本用同一份快照。"""
 import argparse
+from collections import Counter
 import datetime as dt
 import math
 from pathlib import Path
@@ -114,19 +115,18 @@ def position(p, held):
     if held is None:
         p["reason"] = f"按规则该持有满仓金额的 {target:g}%，对一下你现在拿着几成"
     else:
-        delta = held-target
-        if target and abs(delta) < p["tolerance"]:
+        delta = c.quantity(held) - c.quantity(target)
+        if target and abs(delta) < c.quantity(p["tolerance"]):
             p["status"] = "不动"
-        diff = ("多了" if delta > 0 else "少了")+f" {abs(delta):g} 个百分点" if delta else "和目标相同"
+        diff = ("多了" if delta > 0 else "少了")+f" {c.unit_text(abs(delta))} 个百分点" if delta else "和目标相同"
         p["reason"] = f"现有 {held:g}%，{diff}，核对上次换档"
 
 
 def settle(p, book):
     o = p["order"]
     bad = bool(book["missing"] or book["errors"])
-    order = c.order_result(o["due"], book["bought"], book["used"], o["cap"], o["active"], o["stale"])
-    if bad:
-        order = c.order_result(o["due"], None, 0, o["cap"], o["active"], o["stale"])
+    bought, used = (None, 0) if bad else (book["bought"], book["used"])
+    order = c.order_result(o["due"], bought, used, o["cap"], o["active"], o["stale"])
     p.update(order=order, book=book, bad=bad, status=order["status"], reason=order["reason"])
 
 
@@ -135,6 +135,11 @@ def safe_message(exc):
     if re.search(r"[A-Za-z]:[\\/]|[/\\]{2}|/\w+/", text):
         return "请检查本地文件和数据来源。"
     return text
+
+
+def number(value):
+    # JSON 的 true 在 Python 里也能参加算术，不能把它当作 1 份。
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def validate(rule, us):
@@ -146,30 +151,46 @@ def validate(rule, us):
                 raise ValueError(f"{key} 不是指数代码")
         if not isinstance(rule["name"], str) or not ledger.short_name(rule["name"]):
             raise ValueError("缺指数名")
-    if rule.get("type") == "position" and not us:
-        return
+        if not isinstance(rule["rulers"], list) or not rule["rulers"]:
+            raise ValueError("请填写估值尺子列表")
+        if rule.get("type") == "position":
+            for key in ("bounds", "weights"):
+                if not isinstance(rule[key], list) or not all(map(number, rule[key])):
+                    raise ValueError("请核对仓位分界和各档仓位")
+            return
+        extra = rule.get("monthly_extra")        # 留空和不写一样
+        if extra and (not isinstance(extra, dict) or not all(number(extra.get(k)) for k in ("score", "units"))):
+            raise ValueError("请核对每月另买的分界和份数")
     tiers = rule["tiers"]
-    if not tiers or len(set(tiers)) != len(tiers) or not all(0 < t < 100 for t in tiers):
+    if (not isinstance(tiers, list) or not tiers or not all(number(t) and 0 < t < 100 for t in tiers)
+            or len(set(tiers)) != len(tiers)):
         raise ValueError("请核对档位")
     for key in ("units_per_point", "daily_cap"):
-        if not 0 < rule.get(key, 1) < math.inf:
+        value = rule.get(key, 1 if key == "daily_cap" else None)
+        if not number(value) or value <= 0:
             raise ValueError("请核对每档份数和每天上限")
-    if us and not 0 <= rule["brake"] <= 100:
+    if us and not (number(rule["brake"]) and 0 <= rule["brake"] <= 100 and number(rule["review_cape"])):
         raise ValueError("请核对刹车线")
     levels = rule["quarterly" if us else "multipliers"]
-    if not levels or not all(0 <= score <= 100 and 0 <= multiple < math.inf for score,multiple in levels):
+    if (not isinstance(levels, list) or not levels
+            or not all(number(score) and 0 <= score <= 100 and number(multiple) and multiple >= 0
+                       for score, multiple in levels)
+            or len({score for score, _ in levels}) != len(levels)):
         raise ValueError("请核对分界和倍数")
     rule["tiers"] = sorted(tiers)
 
 
 def collect(data, own, now, offline, book, holdings, demo=False):
     items, specs = [], []
-    rules = [(r, False) for r in data["indices"]]
+    entries = []
+    for raw in data["indices"]:
+        r = raw.copy() if isinstance(raw, dict) else {}
+        entries.append((r, ledger.short_name(str(r.get("name", "未命名指数"))), False))
     if "sp500" in data:
-        rules.append((data["sp500"], True))
-    for raw, us in rules:
-        r = dict(raw) if isinstance(raw, dict) else {}
-        name = "标普500" if us else ledger.short_name(str(r.get("name", "未命名指数")))
+        raw = data["sp500"]
+        entries.append((raw.copy() if isinstance(raw, dict) else {}, "标普500", True))
+    counts = Counter(ledger.clean(name) for _, name, _ in entries)
+    for r, name, us in entries:
         r["active"] = own and c.confirmed(r, data, now.date())
         notes = []
         kind = "sp" if us else r.get("type", "drawdown")
@@ -180,8 +201,13 @@ def collect(data, own, now, offline, book, holdings, demo=False):
                               since={}, monthly=bool(r.get("monthly_extra"))))
         try:
             validate(r, us)
-            if any(ledger.clean(prev["name"]) == ledger.clean(name) for prev in items[:-1]):
+            if counts[ledger.clean(name)] > 1:
                 raise ValueError("指数名重复，请核对规则")
+        except (Exception, SystemExit) as exc:
+            item.update(error=True, invalid_rule=True, status="待核验",
+                        reason="指数规则格式有误，请核对字段和数值。"+safe_message(exc))
+            continue
+        try:
             item.update(overseas(r, now, offline, notes) if us else domestic(r, now, offline, notes, demo))
             if kind == "position":
                 position(item, holdings.get(name))
@@ -193,11 +219,7 @@ def collect(data, own, now, offline, book, holdings, demo=False):
     books = ledger.count(book, specs, now.strftime("%Y%m%d"))
     for item in items:
         if "order" in item and not item.get("error"):
-            if sum(ledger.clean(x["name"]) == ledger.clean(item["name"]) for x in items) > 1:
-                item.update(error=True,status="待核验" if item["rule"]["active"] else "规则未覆盖",
-                            reason="指数名重复，请核对规则")
-            else:
-                settle(item, books[item["name"]])
+            settle(item, books[item["name"]])
     return items
 
 

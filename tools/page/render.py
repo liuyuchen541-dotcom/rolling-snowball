@@ -39,23 +39,32 @@ def fold(text, title="对照原表"):
     return f'<details><summary>{title}</summary><small>表格显示不全时，向右滚动查看其余列 →</small>{text}</details>'
 
 
-def original(p):
-    # 只复用原命令的表格展示，所有判断和绘图均来自结构化结果。
+def printed_report(printer, item):
+    """只复用命令行的表格和说明。判断和绘图仍取结构化结果。"""
     stream = io.StringIO()
+    with contextlib.redirect_stdout(stream):
+        printer(item)
+    rows, tables, notes = [], [], []
+    for line in stream.getvalue().replace("**", "").splitlines()+[""]:
+        if line.startswith("|"):
+            parts = [x.strip() for x in line[1:].removesuffix("|").split("|")]
+            if not all(re.fullmatch(":?-+:?", x) for x in parts):
+                rows.append([e(x) for x in parts])
+            continue
+        if rows:
+            tables.append(table(rows[0], rows[1:]))
+            rows = []
+        if line.strip().startswith("-"):
+            notes.append(f"<p>{e(line.strip(' -'))}</p>")
+    return "".join(tables) or "<p>没有可显示的原表</p>", "".join(notes)
+
+
+def original(p):
     source = p
     if p["bad"] or p["order"]["stale"]:
         source = dict(p, order=dict(p["order"], bought=None))
-    with contextlib.redirect_stdout(stream):
-        (sp.print_spx if p["kind"] == "sp" else idx.print_drawdown)(source)
-    rows, tables = [], []
-    for line in stream.getvalue().splitlines()+[""]:
-        if line.startswith("|"):
-            if "---" not in line:
-                rows.append([e(x.strip().replace("**", "")) for x in line.strip("|").split("|")])
-        elif rows:
-            tables.append(table(rows[0], rows[1:]))
-            rows = []
-    return "".join(tables)
+    printer = sp.print_spx if p["kind"] == "sp" else idx.print_drawdown
+    return printed_report(printer, source)[0]
 
 
 def title(p, label):
@@ -69,10 +78,10 @@ def units(p, t):
     if o["stale"]:
         return "—", "待核验"
     if p["bad"]:
-        return f'— / {o["due"][t]:g}', "待核验"
+        return f'— / {c.unit_text(o["due"][t])}', "待核验"
     due, count = o["due"][t], o["bought"].get(t, 0)
     gap = o["short"][t]
-    return f"{count:g} / {due:g}", f"差 {gap:g} 份" if gap else "买齐了"
+    return f"{c.unit_text(count)} / {c.unit_text(due)}", f"差 {c.unit_text(gap)} 份" if gap else "买齐了"
 
 
 def state(p, t):
@@ -166,23 +175,24 @@ def ring(p):
     o, book = p["order"], p["book"]
     uncertain = p["bad"] or o["stale"] or not o["active"]
     total = o["total"]
-    bought = sum(min(d, book["bought"].get(t, 0)) for t, d in o["due"].items())
+    bought = sum(min(c.quantity(d), c.quantity(book["bought"].get(t, 0))) for t, d in o["due"].items())
     empty = "仅演示" if not o["active"] else "待核验" if uncertain else "没到档" if not any(v["hit"] for v in p["tiers"].values()) else (
         "刹车，不买" if p.get("braked") else "0 倍，不买" if not p["times"] else "已涨回")
     dashed = 'stroke-dasharray="5 5"' if uncertain else ""
     arc, label = "", f'<b class="emptytext">{empty}</b>'
     if total and not uncertain:
-        label = f"<b>{bought:g} / {total:g}</b>份"
-        arc = f'<circle class="arc" cx="55" cy="55" r="49" pathLength="100" stroke="var(--gold)" stroke-dasharray="100" stroke-dashoffset="{100-100*bought/total}" stroke-linecap="round"/>'
-    a = "—" if uncertain else f"{bought:g}"
-    b = "—" if o["stale"] else f"{total:g}"
-    limit = "—" if uncertain or o["units"] is None else fresh(f"{o['units']:g}", "—")
+        pair = f"{c.unit_text(bought)} / {c.unit_text(total)}"
+        label = (f'<b class="long">{pair}</b>' if len(pair) > 9 else f'<b>{pair}</b>') + "份"
+        arc = f'<circle class="arc" cx="55" cy="55" r="49" pathLength="100" stroke="var(--gold)" stroke-dasharray="100" stroke-dashoffset="{100-100*float(bought/c.quantity(total))}" stroke-linecap="round"/>'
+    a = "—" if uncertain else f"{c.unit_text(bought)}"
+    b = "—" if o["stale"] else f"{c.unit_text(total)}"
+    limit = "—" if uncertain or o["units"] is None else c.unit_text(o["units"])
     foot = p["decision"]
     if p["status"] == "买":
-        foot = fresh(p["dated"]+(f'，还差 {o["rest"]:g} 份' if o["rest"] else "，就买齐了"))
+        foot = fresh(p["dated"]+(f'，还差 {c.unit_text(o["rest"])} 份' if o["rest"] else "，就买齐了"))
     return f"""{title(p,'本轮份数')}<div class="ring"><svg viewBox="0 0 110 110" aria-hidden="true">
 <circle cx="55" cy="55" r="49" {dashed}/>{arc}</svg><div>{label}</div></div>
-<div class="facts"><div>已买<b>{a}</b></div><div>该有<b>{b}</b></div><div>今天最多<b>{limit}</b></div></div>
+<div class="facts"><div>已买<b>{a}</b></div><div>该有<b>{b}</b></div><div class="live">今天最多<b>{limit}</b></div></div>
 <div class="footline">{foot}</div>{fold(p['original'])}"""
 
 
@@ -191,7 +201,7 @@ def parts(p):
     for t, v in p["tiers"].items():
         due = o["due"][t]
         known = o["active"] and due and not (o["stale"] or p["bad"])
-        fill = min(100, p["book"]["bought"].get(t, 0)*100/due) if known else 0
+        fill = min(100, float(c.quantity(p["book"]["bought"].get(t, 0))*100/c.quantity(due))) if known else 0
         cls = "empty reached" if not known and v["hit"] else "empty" if not known else "gap" if fill < 100 else ""
         bars += f'<i class="{cls}" style="flex:{t};--filled:{fill}%"></i>'
         rows.append([f"跌 {t:g}%", f'{v["level"]:,.0f}', units(p,t)[0] if due else "—", state(p,t)])
@@ -207,16 +217,16 @@ def ledger_card(p):
     for n, reason in book["errors"]+book["warnings"]:
         text += f'<p>第 {n} 行 · {e(reason)}</p>'
     if book["rows"]:
-        rows = [[c.show_day(d), c.tier_name(t), "—" if o["stale"] else f"{u:g} 份", status]
+        rows = [[c.show_day(d), c.tier_name(t), "—" if o["stale"] else f"{c.unit_text(u)} 份", status]
                 for n,d,t,u,status in book["rows"]]
         text += table(["下单日期","档位","份数","状态"], rows, True)
-        if not p["bad"] and not o["stale"] and any(u > o["due"].get(t,0) for t,u in book["bought"].items()):
+        if not p["bad"] and not o["stale"] and any(c.quantity(u) > c.quantity(o["due"].get(t,0)) for t,u in book["bought"].items()):
             text += "<small>圆环按每档该有的份数封顶，多买的不抵其他档。</small>"
         if book["errors"]:
             return text+f'<div class="footline">还有 {len(book["errors"])} 行没读准，先不算总数</div>'
         text += f'<div class="footline">这一轮数进去 {len(rows)} 笔'
         if not o["stale"]:
-            text += f'，共 {sum(r[3] for r in book["rows"]):g} 份'
+            text += f'，共 {c.unit_text(sum(c.quantity(r[3]) for r in book["rows"]))} 份'
         text += "</div>"
     elif book["errors"]:
         text += f'<div class="footline">还有 {len(book["errors"])} 行没读准，先不算总数</div>'
@@ -230,25 +240,39 @@ def gauge(p):
     detail = f'全部历史 {scores[0]:.1f} · 近五年 {scores[1]:.1f}'
     if len(scores) > 2:
         detail += f' · 压力测试 {scores[2]:.1f} 和 {scores[3]:.1f}'
-    text = f'<div class="gauge"><div class="between"><b>{p["label"]}　{min(scores):.1f} 分 · {p["times"]:g} 倍</b><small>{detail}</small></div><div class="rail">'
+    text = f'<div class="gauge"><div class="between"><b>{p["label"]}　{min(scores):.1f} 分 · {p["times"]:g} 倍</b><small>{detail}</small></div>'
     rules = p["rule"]["multipliers"]
     positive = sorted({v for _,v in rules if v > 0})
     bounds = sorted({0,100} | {v for v, _ in rules if 0 < v < 100})
+    # 相邻分界太近时保留色带比例，把分界和倍数成对移到下方。
+    at_end = any(v == 100 for v, _ in rules)
+    dense = at_end or any(hi-lo < 18 or len(f"{c.multiplier(lo, rules):g}") > 3
+                          for lo, hi in zip(bounds, bounds[1:]))
+    text += '<div class="rail dense">' if dense else '<div class="rail">'
+    keys = []
     for i, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
         times = c.multiplier(lo, rules)
         label = f"{times:g} 倍" if times else "不买"
         shade = (times-positive[0])/(positive[-1]-positive[0]) if times and len(positive)>1 else 0
         css = "colored" if times else ""
-        if abs(min(scores)-(lo+hi)/2) < 7:
+        if dense:
+            keys.append(f'<span><b>{lo:g} 分起</b> {label}</span>')
+            label = ""
+        elif abs(min(scores)-(lo+hi)/2) < 7:
             css += " near"
         text += f'<span class="{css}" style="width:{hi-lo}%;--n:{i};--shade:{100*shade:.2f}%"><b>{label}</b></span>'
+    if at_end:
+        times = c.multiplier(100, rules)
+        label = f"{times:g} 倍" if times else "不买"
+        keys.append(f'<span><b>100 分</b> {label}</span>')
     for i,v in enumerate(sorted(set(scores))):
         cls = "" if i else "key"
         text += f'<i class="{cls}" style="left:{v}%"></i>'
-    for v in bounds:
+    for v in ([0, 100] if dense else bounds):
         align = "transform:none" if not v else "transform:translateX(-100%)" if v == 100 else ""
         text += f'<em style="left:{v}%;{align}">{v:g}</em>'
-    return text+"</div></div>"
+    legend = '<div class="railKey">'+"".join(keys)+"</div>" if keys else ""
+    return text+"</div>"+legend+"</div>"
 
 
 def small_plot(data, today, line=None, stairs=False):
@@ -316,19 +340,14 @@ def histories(p):
 def industry(p):
     walk, rule = p["walk"], p["rule"]
     series = [(d,rule["weights"][level]) for d,level in zip(walk["days"],walk["path"])]
-    stream = io.StringIO()
-    with contextlib.redirect_stdout(stream):
-        idx.print_position(p)
-    lines = stream.getvalue().replace("**","").splitlines()
-    rows = [[e(x.strip()) for x in line.strip("|").split("|")] for line in lines if line.startswith("|") and "---" not in line]
-    notes = "".join(f"<p>{e(line.strip(' -'))}</p>" for line in lines if line.strip().startswith("-"))
+    tables, notes = printed_report(idx.print_position, p)
     marks = "".join(f"<p>到 {s:g} 分才{direction} {weight:g}% · 约 {point:,.0f} 点</p>"
                     for direction,weight,s,point in p["marks"])
     return f"""<article class="card wide">{title(p,'该持有满仓金额的 '+str(p['weight'])+'%')}
 <p>便宜度 · 全部历史 {walk['full'][-1]:.1f} · 近五年 {walk['near'][-1]:.1f}</p>
 {small_plot(series,p['weight'],stairs=rule["weights"])}{marks}
 <small>换档要多跨 {rule.get('hysteresis',5):g} 分，清仓后回到 {rule.get('reentry',50):g} 分才重新开始。</small>
-{fold(table(rows[0],rows[1:]))}</article><article class="card"><h2>脚本原规则与注意事项</h2>{notes}</article>"""
+{fold(tables)}</article><article class="card"><h2>脚本原规则与注意事项</h2>{notes}</article>"""
 
 
 def prepare(p, n, date, demo):
@@ -365,13 +384,15 @@ def prepare(p, n, date, demo):
         if p["review"]:
             p["check"] += " · 很贵了，专门复核"
         if not o["stale"] and not p["bad"] and o["gap"]:
-            p["detail"] += f' · 还差 {o["gap"]:g} 份'
-    p["action"] = f'买 {p["order"]["units"]:g} 份' if p["status"] == "买" else p["status"]
+            p["detail"] += f' · 还差 {c.unit_text(o["gap"])} 份'
+    p["action"] = f'买 {c.unit_text(p["order"]["units"])} 份' if p["status"] == "买" else p["status"]
     p["dated"] = date+"："+p["action"]
     p["decision"] = fresh(p["dated"]) if p["status"] == "买" else p["dated"]
 
 
 def short_check(p):
+    if p.get("invalid_rule") and not p.get("broken_file"):
+        return "规则格式有误"
     if p.get("broken_file"):
         return "文件读不了"
     if p.get("error"):
@@ -428,7 +449,7 @@ def overview(items, draws, sentence, date):
         count = sum(x["status"] == "待核验" for x in items)
         down = '<svg class="icon" viewBox="0 0 24 24"><path d="m3 5 6 7 4-4 8 10m-6 0h6v-6"/></svg>'
         dial = '<svg class="icon" viewBox="0 0 24 24"><path d="M2 17a10 10 0 1 1 20 0M12 16l5-7"/><circle cx="12" cy="16" r="1"/></svg>'
-        for icon, value, sub in [(down,p["stage"],f'还差 {p["order"]["gap"]:g} 份'),
+        for icon, value, sub in [(down,p["stage"],f'还差 {c.unit_text(p["order"]["gap"])} 份'),
                                  (dial,f'{min(p["scores"]):.1f}',f'便宜度，按 {p["times"]:g} 倍'),
                                  ("?",f"另有 {count} 样","待核验")]:
             if (icon == "?" and not count) or (multi and icon != "?"):
@@ -479,7 +500,7 @@ def detail(p):
         return text+"</section>"
     if p["status"] == "买":
         order = p["order"]
-        allocation = "、".join(f"{c.tier_name(t)} {n:g} 份" for t,n in order["today"].items() if n)
+        allocation = "、".join(f"{c.tier_name(t)} {c.unit_text(n)} 份" for t,n in order["today"].items() if n)
         text += "<p>"+fresh(allocation+"。"+REMINDER, "")+"</p>"
     notes = list(p["notes"])
     if p["kind"] == "drawdown":
